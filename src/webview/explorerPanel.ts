@@ -23,6 +23,8 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   private view: vscode.WebviewView | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private pendingAddConnection = false;
+  /** Last explicit-connect failure per connection, shown on the tree card. */
+  private readonly connectErrors = new Map<string, string>();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -121,6 +123,37 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
           await this.removeConnection(message.connectionId, message.requestId);
           return;
 
+        case 'reorderConnections':
+          await this.connectionStore.reorderConnections(message.orderedIds);
+          await this.postState(message.requestId);
+          return;
+
+        case 'connectConnection':
+          await this.connectConnection(message.connectionId, message.requestId);
+          return;
+
+        case 'moveConnection':
+          await this.connectionStore.moveConnection(message.connectionId, message.folderId, message.orderedIds);
+          await this.postState(message.requestId);
+          return;
+
+        case 'createFolder':
+          await this.createFolder(message.requestId);
+          return;
+
+        case 'renameFolder':
+          await this.renameFolder(message.folderId, message.requestId);
+          return;
+
+        case 'removeFolder':
+          await this.removeFolder(message.folderId, message.requestId);
+          return;
+
+        case 'reorderFolders':
+          await this.connectionStore.reorderFolders(message.orderedIds);
+          await this.postState(message.requestId);
+          return;
+
         case 'pickSqliteFile': {
           const filePath = await this.pickSqliteFile();
           this.postEvent({ kind: 'sqliteFilePicked', filePath }, message.requestId);
@@ -144,10 +177,16 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
           return;
 
         case 'testConnection': {
-          const result = await testConnection(message.connection, () =>
-            message.connection.type === 'mysql' && message.connection.id
-              ? this.connectionStore.getMySqlPassword(message.connection.id)
-              : Promise.resolve(undefined),
+          const result = await testConnection(
+            message.connection,
+            () =>
+              message.connection.type === 'mysql' && message.connection.id
+                ? this.connectionStore.getMySqlPassword(message.connection.id)
+                : Promise.resolve(undefined),
+            () =>
+              message.connection.type === 'mysql' && message.connection.id
+                ? this.connectionStore.getSshSecret(message.connection.id)
+                : Promise.resolve(undefined),
           );
           this.postEvent(
             { kind: 'testConnectionResult', ok: result.ok, message: result.message },
@@ -176,8 +215,66 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   private async postState(requestId?: string): Promise<void> {
-    const [tree, connections] = await Promise.all([this.buildTree(), this.connectionStore.listConnections()]);
-    this.postEvent({ kind: 'state', tree, connections }, requestId);
+    const [tree, connections, folders] = await Promise.all([
+      this.buildTree(),
+      this.connectionStore.listConnections(),
+      this.connectionStore.listFolders(),
+    ]);
+    this.postEvent({ kind: 'state', tree, connections, folders }, requestId);
+  }
+
+  // Folder names come from native input boxes: webview prompt() is blocked in
+  // the VS Code webview sandbox, same as the confirmation modals.
+  private async createFolder(requestId?: string): Promise<void> {
+    const name = await vscode.window.showInputBox({
+      prompt: 'Folder name',
+      placeHolder: 'e.g. Northwind, Acme Mobile',
+      validateInput: (value) => (value.trim() ? undefined : 'Folder name is required.'),
+    });
+    if (name === undefined) {
+      return;
+    }
+
+    await this.connectionStore.createFolder(name.trim());
+    await this.postState(requestId);
+  }
+
+  private async renameFolder(folderId: string, requestId?: string): Promise<void> {
+    const folder = await this.connectionStore.getFolder(folderId);
+    if (!folder) {
+      throw new Error('Folder not found.');
+    }
+
+    const name = await vscode.window.showInputBox({
+      prompt: 'Folder name',
+      value: folder.name,
+      validateInput: (value) => (value.trim() ? undefined : 'Folder name is required.'),
+    });
+    if (name === undefined) {
+      return;
+    }
+
+    await this.connectionStore.renameFolder(folderId, name.trim());
+    await this.postState(requestId);
+  }
+
+  private async removeFolder(folderId: string, requestId?: string): Promise<void> {
+    const folder = await this.connectionStore.getFolder(folderId);
+    if (!folder) {
+      throw new Error('Folder not found.');
+    }
+
+    const choice = await vscode.window.showWarningMessage(
+      `Remove folder "${folder.name}"? Its connections move back to the top level.`,
+      { modal: true },
+      'Remove folder',
+    );
+    if (choice !== 'Remove folder') {
+      return;
+    }
+
+    await this.connectionStore.removeFolder(folderId);
+    await this.postState(requestId);
   }
 
   private async buildTree(): Promise<ConnectionTreeNode[]> {
@@ -186,6 +283,23 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   private async buildConnectionNode(connection: ConnectionMeta): Promise<ConnectionTreeNode> {
+    // No client yet: stay disconnected instead of eagerly connecting to every
+    // database when the sidebar loads. A failed explicit connect is remembered
+    // so the card can show why.
+    if (!this.clientManager.hasClient(connection.id)) {
+      const lastError = this.connectErrors.get(connection.id);
+      return {
+        connectionId: connection.id,
+        connectionType: connection.type,
+        name: connection.name,
+        folderId: connection.folderId,
+        environment: connection.environment,
+        status: lastError ? 'error' : 'disconnected',
+        message: lastError,
+        schemas: [],
+      };
+    }
+
     try {
       const client = await this.clientManager.getClient(connection.id);
       const schemas = await client.listSchemas();
@@ -202,6 +316,8 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
         connectionId: connection.id,
         connectionType: connection.type,
         name: connection.name,
+        folderId: connection.folderId,
+        environment: connection.environment,
         status: 'connected',
         schemas: schemaNodes,
       };
@@ -210,11 +326,28 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
         connectionId: connection.id,
         connectionType: connection.type,
         name: connection.name,
+        folderId: connection.folderId,
+        environment: connection.environment,
         status: 'error',
         message: toUserError(error).message,
         schemas: [],
       };
     }
+  }
+
+  /**
+   * Connect (or reconnect) one connection. The client is rebuilt from scratch
+   * so this doubles as a "reload connection": fresh client, fresh schema list.
+   */
+  private async connectConnection(connectionId: string, requestId?: string): Promise<void> {
+    await this.clientManager.invalidate(connectionId);
+    try {
+      await this.clientManager.getClient(connectionId);
+      this.connectErrors.delete(connectionId);
+    } catch (error) {
+      this.connectErrors.set(connectionId, toUserError(error).message);
+    }
+    await this.postState(requestId);
   }
 
   private async saveConnection(
@@ -225,6 +358,15 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     const normalized = normalizeConnectionInput(input, mode);
     const saved = await this.connectionStore.upsertConnection(normalized);
     await this.clientManager.invalidate(saved.id);
+
+    // Connect right away: the user just acted on this connection and expects
+    // to see its tree (or the failure) without a second click.
+    try {
+      await this.clientManager.getClient(saved.id);
+      this.connectErrors.delete(saved.id);
+    } catch (error) {
+      this.connectErrors.set(saved.id, toUserError(error).message);
+    }
 
     this.postEvent(
       {
@@ -251,6 +393,7 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
 
     await this.connectionStore.removeConnection(connectionId);
     await this.clientManager.invalidate(connectionId);
+    this.connectErrors.delete(connectionId);
     this.tablePanels.closeConnectionPanels(connectionId);
     this.queryPanels.closeConnectionPanels(connectionId);
 
@@ -292,8 +435,9 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     }
 
     const fileName = fileUri.path.split('/').pop() ?? 'file';
+    const prodPrefix = connection.environment === 'prod' ? 'PRODUCTION: ' : '';
     const choice = await vscode.window.showWarningMessage(
-      `Run ${statementCount} statement${statementCount === 1 ? '' : 's'} from "${fileName}" against "${connection.name}"? This may modify data and cannot be undone.`,
+      `${prodPrefix}Run ${statementCount} statement${statementCount === 1 ? '' : 's'} from "${fileName}" against "${connection.name}"? This may modify data and cannot be undone.`,
       { modal: true },
       'Run',
     );
@@ -396,6 +540,18 @@ function normalizeConnectionInput(input: ConnectionInput, mode: 'add' | 'edit'):
     throw new Error('MySQL database is required.');
   }
 
+  if (input.sshTunnel?.enabled) {
+    if (!input.sshTunnel.host.trim()) {
+      throw new Error('SSH host is required when the tunnel is enabled.');
+    }
+    if (!input.sshTunnel.user.trim()) {
+      throw new Error('SSH user is required when the tunnel is enabled.');
+    }
+    if (input.sshTunnel.authMethod === 'key' && !input.sshTunnel.keyPath?.trim()) {
+      throw new Error('SSH private key path is required for key authentication.');
+    }
+  }
+
   return {
     ...input,
     id: mode === 'edit' ? input.id : undefined,
@@ -404,5 +560,15 @@ function normalizeConnectionInput(input: ConnectionInput, mode: 'add' | 'edit'):
     user: input.user.trim(),
     database: input.database.trim(),
     port: Number.isFinite(input.port) && input.port > 0 ? input.port : 3306,
+    sshTunnel: input.sshTunnel?.enabled
+      ? {
+          ...input.sshTunnel,
+          host: input.sshTunnel.host.trim(),
+          user: input.sshTunnel.user.trim(),
+          port:
+            Number.isFinite(input.sshTunnel.port) && input.sshTunnel.port > 0 ? input.sshTunnel.port : 22,
+          keyPath: input.sshTunnel.keyPath?.trim() || undefined,
+        }
+      : undefined,
   };
 }
