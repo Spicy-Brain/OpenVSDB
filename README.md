@@ -28,6 +28,15 @@ A free VS Code extension to browse and edit MySQL and SQLite databases from an A
   - Non-secret connection metadata is persisted in `globalState` so connections remain available across workspaces.
   - MySQL passwords are stored in `SecretStorage` only.
 
+## SSH integration API
+
+The extension exports a small versioned API for extensions running in the same
+VS Code extension host. `listSshEndpoints()` lists MySQL connections with enabled
+SSH tunnels; `getSshEndpoint(id)` resolves one by ID. The API contains connection
+metadata only and never exposes passwords or key passphrases. OpenTinker uses it
+to offer SSH runtimes while keeping its execution host and Laravel path separate
+from the database tunnel host.
+
 ## Build and run
 
 ```bash

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { toSshEndpoint, type OpenVsdbApi } from './api';
 import { registerLanguageModelTools } from './ai/lmTools';
 import { DbClientManager } from './db/clientManager';
 import { ConnectionStore } from './state/connectionStore';
@@ -10,7 +11,7 @@ import { QueryPanelManager } from './webview/queryPanelManager';
 import { SqlDocumentRunner } from './webview/sqlDocumentRunner';
 import { TablePanelManager } from './webview/tablePanelManager';
 
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
   const connectionStore = new ConnectionStore(context);
   const queryHistory = new QueryHistoryStore(context);
   const clientManager = new DbClientManager(connectionStore);
@@ -117,6 +118,18 @@ export function activate(context: vscode.ExtensionContext): void {
       void clientManager.disposeAll();
     }),
   );
+
+  return {
+    apiVersion: 1,
+    listSshEndpoints: async () =>
+      (await connectionStore.listConnections())
+        .map(toSshEndpoint)
+        .filter((endpoint): endpoint is NonNullable<typeof endpoint> => endpoint !== undefined),
+    getSshEndpoint: async (id) => {
+      const connection = await connectionStore.getConnection(id);
+      return connection ? toSshEndpoint(connection) : undefined;
+    },
+  };
 }
 
 export function deactivate(): void {
