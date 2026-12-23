@@ -1,159 +1,333 @@
-import * as fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { quoteIdentifier } from '../sql/identifier';
+import { isWord, significantTokens } from '../sql/lexer';
+import { sqlLiteral } from '../sql/literals';
+import { buildInsert, rowIdAlias } from '../sql/mutations';
+import { buildTableSelect, normalizePage } from '../sql/tableSelect';
 import {
   ColumnInfo,
   DbObject,
   DeleteRowsRequest,
+  ForeignKeyLink,
   InsertRowRequest,
-  RawQueryResult,
-  RowData,
-  RowKey,
-  Scalar,
+  RawValue,
   SqliteConnectionMeta,
   TableInfo,
   TableQuery,
   TableQueryResult,
+  TableRelations,
   UpdateRowsRequest,
 } from '../types';
-import { DatabaseClient } from './client';
-import { chooseWritableKey, UniqueIndexCandidate } from './keyStrategy';
-import { isLockedSqliteError, toScalar } from './valueCodec';
-import { quoteIdentifier, quoteQualifiedIdentifier } from '../sql/identifier';
-import { buildFilterClause, buildOrderByClause } from '../sql/queryFragments';
-import { splitSqlStatements, statementReturnsRows } from '../sql/statements';
+import { DatabaseClient, DatabaseSession, SessionOptions } from './client';
+import { UniqueIndexCandidate, chooseWritableKey } from './keyStrategy';
+import { toRowData } from './rows';
+import { assertWritable, writeDeletes, writeUpdates } from './rowWriter';
+import { SqliteProcess } from './sqliteProcess';
+import { SqliteSession, sqliteExecutor, sqliteTransaction } from './sqliteSession';
+import { baseType } from './valueCodec';
 
-const ROWID_ALIAS = '__dbx_rowid';
+const COUNT_TIMEOUT_MS = 5000;
 
-interface SqliteRunResult {
-  lastID: number;
-  changes: number;
-}
-
-interface SqliteTableInfoRow {
-  cid: number;
-  name: string;
-  type: string;
-  notnull: number;
-  dflt_value: unknown;
-  pk: number;
-}
-
-interface SqliteIndexListRow {
-  seq: number;
-  name: string;
-  unique: number;
-  origin: string;
-  partial: number;
-}
-
-interface SqliteIndexInfoRow {
-  seqno: number;
-  cid: number;
-  name: string;
-}
-
-interface SqliteDatabaseListRow {
-  seq: number;
-  name: string;
-  file: string;
-}
+/** `hidden` in PRAGMA table_xinfo. */
+const HIDDEN_VIRTUAL_TABLE_COLUMN = 1;
 
 /**
- * SQLite access via the Node built-in `node:sqlite` (extension host Node ≥ 22.13
- * / VS Code ≥ ~1.102). No native addon means one universal VSIX for every
- * OS/architecture. The API is synchronous; the async wrappers below keep the
- * {@link DatabaseClient} contract (and the UI's call sites) unchanged.
+ * SQLite access via Node's built-in `node:sqlite`, so one VSIX runs on every
+ * OS and architecture. Every connection lives in its own process: see
+ * sqliteHost.ts.
  */
 export class SqliteClient implements DatabaseClient {
-  public readonly dialect = 'sqlite' as const;
-  private readonly db: DatabaseSync;
+  readonly dialect = 'sqlite' as const;
+  private readonly sessions = new Set<SqliteSession>();
+  private queue: Promise<unknown> = Promise.resolve();
 
-  private constructor(private readonly connection: SqliteConnectionMeta, database: DatabaseSync) {
-    this.db = database;
+  private constructor(
+    private readonly filePath: string,
+    readonly readOnly: boolean,
+    private readonly host: SqliteProcess,
+  ) {}
+
+  static async create(connection: SqliteConnectionMeta, readOnly: boolean): Promise<SqliteClient> {
+    const host = await SqliteProcess.open(connection.filePath, readOnly);
+    return new SqliteClient(connection.filePath, readOnly, host);
   }
 
-  static async create(connection: SqliteConnectionMeta): Promise<SqliteClient> {
-    // DatabaseSync creates missing files by default; a typo'd path should be a
-    // clear error instead of a silently-born empty database.
-    if (!fs.existsSync(connection.filePath)) {
-      throw new Error(`SQLite database file not found: ${connection.filePath}`);
-    }
-
-    return new SqliteClient(connection, new DatabaseSync(connection.filePath));
+  isAlive(): boolean {
+    return this.host.isAlive();
   }
 
   async dispose(): Promise<void> {
-    this.db.close();
+    await Promise.all([...this.sessions].map((session) => session.dispose()));
+    this.host.close(new Error('The connection was closed.'));
+  }
+
+  async openSession(options: SessionOptions = {}): Promise<DatabaseSession> {
+    const readOnly = this.readOnly || Boolean(options.readOnly);
+    const host = await SqliteProcess.open(this.filePath, readOnly);
+    const session = new SqliteSession(host, readOnly);
+    this.sessions.add(session);
+    void host.closed.then(() => {
+      this.sessions.delete(session);
+      options.onClosed?.();
+    });
+    return session;
+  }
+
+  openTransactionCount(): number {
+    return [...this.sessions].filter((session) => session.transactionOpen).length;
   }
 
   async listSchemas(): Promise<string[]> {
-    const rows = await this.all<SqliteDatabaseListRow>('PRAGMA database_list');
-    return rows.map((row) => row.name);
+    const rows = await this.exclusive(() => this.host.rows('PRAGMA database_list'));
+    return rows.map((row) => String(row[1]));
   }
 
   async listObjects(schema: string): Promise<DbObject[]> {
-    const schemaSql = quoteIdentifier('sqlite', schema);
-    const sql = `
-      SELECT name, type
-      FROM ${schemaSql}.sqlite_master
-      WHERE type IN ('table', 'view')
-        AND name NOT LIKE 'sqlite_%'
-      ORDER BY type ASC, name ASC
-    `;
+    const rows = await this.exclusive(() =>
+      this.host.rows(
+        `SELECT name, type FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master
+         WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+         ORDER BY type, name`,
+      ),
+    );
+    return rows.map(([name, type]) => ({ schema, name: String(name), type: type === 'view' ? 'view' : 'table' }));
+  }
 
-    const rows = await this.all<{ name: string; type: string }>(sql);
-
-    return rows.map((row) => ({
-      schema,
-      name: row.name,
-      type: row.type === 'view' ? 'view' : 'table',
+  async listColumns(schema: string): Promise<Array<{ table: string; column: string; dataType: string }>> {
+    const rows = await this.exclusive(() =>
+      this.host.rows(
+        `SELECT m.name, c.name, c.type
+         FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master m
+         JOIN pragma_table_xinfo(m.name, ?) c
+         WHERE m.type IN ('table', 'view') AND c.hidden <> ${HIDDEN_VIRTUAL_TABLE_COLUMN}
+         ORDER BY m.name, c.cid`,
+        [schema],
+      ),
+    );
+    return rows.map(([table, column, dataType]) => ({
+      table: String(table),
+      column: String(column),
+      dataType: String(dataType),
     }));
   }
 
-  async getTableInfo(schema: string, name: string, objectType: 'table' | 'view'): Promise<TableInfo> {
-    const tableRows = await this.getPragmaTableInfo(schema, name);
-    const uniqueCandidates = await this.loadUniqueIndexCandidates(schema, name, tableRows);
+  getTableInfo(schema: string, name: string, objectType: 'table' | 'view'): Promise<TableInfo> {
+    return this.exclusive(() => this.loadTableInfo(schema, name, objectType));
+  }
 
-    const primaryKeyColumns = tableRows
-      .filter((row) => row.pk > 0)
-      .sort((a, b) => a.pk - b.pk)
-      .map((row) => row.name);
+  getRelations(schema: string, name: string): Promise<TableRelations> {
+    return this.exclusive(async () => {
+      const master = `${quoteIdentifier('sqlite', schema)}.sqlite_master`;
+      const rows = await this.host.rows(
+        `SELECT m.name, f.id, f."table", f."from", f."to"
+         FROM ${master} m JOIN pragma_foreign_key_list(m.name, ?) f
+         WHERE m.type = 'table' AND (lower(m.name) = lower(?) OR lower(f."table") = lower(?))
+         ORDER BY m.name, f.id, f.seq`,
+        [schema, name, name],
+      );
 
-    const createSqlRow = await this.get<{ sql: string | null }>(
+      const links = new Map<string, { from: string; to: string; columns: Array<{ from: string; to: string | null }> }>();
+      for (const [from, id, to, fromColumn, toColumn] of rows) {
+        const key = `${String(from)}\0${String(id)}`;
+        const link = links.get(key) ?? { from: String(from), to: String(to), columns: [] };
+        link.columns.push({ from: String(fromColumn), to: toColumn === null ? null : String(toColumn) });
+        links.set(key, link);
+      }
+
+      const relations: TableRelations = { references: [], referencedBy: [] };
+      for (const link of links.values()) {
+        // `REFERENCES parent` without columns means the parent's primary key.
+        const parentKey = link.columns.some((column) => column.to === null)
+          ? await this.primaryKeyOf(schema, link.to)
+          : [];
+        const columns = link.columns.map((column, index) => ({
+          from: column.from,
+          to: column.to ?? parentKey[index],
+        }));
+        if (columns.some((column) => !column.to)) {
+          continue;
+        }
+        const constraint = `${link.from}.${columns.map((column) => column.from).join('+')}`;
+        const describe = (table: string, local: 'from' | 'to', foreign: 'from' | 'to'): ForeignKeyLink => ({
+          constraint,
+          schema,
+          table,
+          columns: columns.map((column) => ({ local: column[local], foreign: column[foreign] })),
+        });
+        // A self-referencing key belongs in both lists.
+        if (link.from.toLowerCase() === name.toLowerCase()) {
+          relations.references.push(describe(link.to, 'from', 'to'));
+        }
+        if (link.to.toLowerCase() === name.toLowerCase()) {
+          relations.referencedBy.push(describe(link.from, 'to', 'from'));
+        }
+      }
+      return relations;
+    });
+  }
+
+  queryTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<TableQueryResult> {
+    return this.exclusive(async () => {
+      const info = await this.loadTableInfo(query.schema, query.table, objectType);
+      const expressions = info.columns.map((column) => quoteIdentifier('sqlite', column.name));
+      const byRowId = info.writableKey.kind === 'rowid';
+      if (byRowId) {
+        expressions.push(info.writableKey.columns[0]);
+      }
+      const page = normalizePage(query);
+      const { sql, params } = buildTableSelect('sqlite', info, query, { expressions, page });
+      const rows = await this.host.rows(sql, params);
+      return {
+        info,
+        rows: rows.map((row) => toRowData(info, row, byRowId ? row[info.columns.length] : undefined)),
+        ...page,
+      };
+    });
+  }
+
+  async countTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<number | undefined> {
+    const info = await this.getTableInfo(query.schema, query.table, objectType);
+    const { sql, params } = buildTableSelect('sqlite', info, { filters: query.filters, where: query.where }, {
+      expressions: ['COUNT(*)'],
+    });
+
+    // Its own process: counting scans the table, which must not hold up paging
+    // and has to be stoppable.
+    const host = await SqliteProcess.open(this.filePath, true);
+    const timedOut = new Error('Counting took too long.');
+    const timer = setTimeout(() => host.close(timedOut), COUNT_TIMEOUT_MS);
+    try {
+      const rows = await host.rows(sql, params);
+      return Number(rows[0][0]);
+    } catch (error) {
+      if (error === timedOut) {
+        return undefined;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      host.close(new Error('Done.'));
+    }
+  }
+
+  insertRow(request: InsertRowRequest): Promise<void> {
+    return this.exclusive(async () => {
+      const info = await this.loadTableInfo(request.schema, request.table, 'table');
+      assertWritable(info);
+      await sqliteExecutor(this.host).execute(buildInsert('sqlite', info, request));
+    });
+  }
+
+  updateRows(request: UpdateRowsRequest): Promise<void> {
+    return this.exclusive(async () => {
+      const info = await this.loadTableInfo(request.schema, request.table, 'table');
+      assertWritable(info);
+      await sqliteTransaction(this.host, (executor) => writeUpdates(executor, info, request.updates));
+    });
+  }
+
+  deleteRows(request: DeleteRowsRequest): Promise<void> {
+    return this.exclusive(async () => {
+      const info = await this.loadTableInfo(request.schema, request.table, 'table');
+      assertWritable(info);
+      await sqliteTransaction(this.host, (executor) => writeDeletes(executor, info, request.keys));
+    });
+  }
+
+  async getDdl(schema: string, objectName: string): Promise<string> {
+    // The object first, then the indexes and triggers that belong to it.
+    const rows = await this.exclusive(() =>
+      this.host.rows(
+        `SELECT sql FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master
+         WHERE tbl_name = ? AND sql IS NOT NULL
+         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`,
+        [objectName],
+      ),
+    );
+    if (rows.length === 0) {
+      throw new Error('DDL could not be loaded.');
+    }
+    return rows.map((row) => `${String(row[0])};`).join('\n\n');
+  }
+
+  private async loadTableInfo(schema: string, name: string, objectType: 'table' | 'view'): Promise<TableInfo> {
+    const pragma = (pragmaName: string, argument: string) =>
+      this.host.rows(
+        `PRAGMA ${quoteIdentifier('sqlite', schema)}.${pragmaName}(${sqlLiteral(argument, 'sqlite')})`,
+      );
+
+    const columnRows = (await pragma('table_xinfo', name))
+      .map(([, column, type, notNull, defaultValue, primaryKey, hidden]) => ({
+        name: String(column),
+        type: String(type ?? ''),
+        notNull: notNull === 1,
+        defaultValue,
+        primaryKey: Number(primaryKey),
+        hidden: Number(hidden),
+      }))
+      .filter((column) => column.hidden !== HIDDEN_VIRTUAL_TABLE_COLUMN);
+    if (columnRows.length === 0) {
+      throw new Error(`${objectType === 'view' ? 'View' : 'Table'} not found: ${schema}.${name}`);
+    }
+
+    const primary = columnRows
+      .filter((column) => column.primaryKey > 0)
+      .sort((a, b) => a.primaryKey - b.primaryKey)
+      .map((column) => column.name);
+
+    const unique: UniqueIndexCandidate[] = [];
+    for (const [, indexName, isUnique, , partial] of await pragma('index_list', name)) {
+      if (isUnique !== 1 || partial === 1) {
+        continue;
+      }
+      // An expression part has no column name; it stays in as null.
+      const columns = (await pragma('index_info', String(indexName))).map((row) =>
+        row[2] === null ? null : String(row[2]),
+      );
+      const nullable = columns.some((column) => !columnRows.find((row) => row.name === column)?.notNull);
+      unique.push({ columns, nullable });
+    }
+
+    const [tableRow] = await pragma('table_list', name);
+    const withoutRowId = tableRow?.[4] === 1;
+    const [master] = await this.host.rows(
       `SELECT sql FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master WHERE type = ? AND name = ?`,
       [objectType, name],
     );
+    const autoIncrement = significantTokens(String(master?.[0] ?? ''), 'sqlite').some((token) =>
+      isWord(token, 'AUTOINCREMENT'),
+    );
 
-    const createSql = createSqlRow?.sql ?? '';
-    const allowRowId =
-      objectType === 'table' && createSql.toUpperCase().includes('WITHOUT ROWID') === false;
+    const uniqueColumns = new Set(unique.flatMap((candidate) => candidate.columns));
+    const columns = columnRows.map((column): ColumnInfo => ({
+      name: column.name,
+      dataType: column.type,
+      nullable: !column.notNull,
+      isPrimaryKey: column.primaryKey > 0,
+      isUniqueKey: uniqueColumns.has(column.name),
+      isAutoIncrement: autoIncrement && column.primaryKey > 0,
+      isGenerated: column.hidden > HIDDEN_VIRTUAL_TABLE_COLUMN,
+      isBinary: baseType(column.type) === 'blob',
+      isEditable: true,
+      ...(column.defaultValue === null ? {} : { defaultValue: String(column.defaultValue) }),
+    }));
 
     const writableKey =
       objectType === 'view'
-        ? {
-            kind: 'none' as const,
-            columns: [],
-            reason: 'Views are read-only in this extension.',
-          }
+        ? { kind: 'none' as const, columns: [], reason: 'Views are read-only in this extension.' }
         : chooseWritableKey({
-            primaryKeyColumns,
-            uniqueIndexCandidates: uniqueCandidates,
-            allowRowId,
+            primaryKeyColumns: primary,
+            uniqueIndexCandidates: unique,
+            rowIdColumn: withoutRowId ? undefined : rowIdAlias(columns.map((column) => column.name)),
           });
 
-    const uniqueColumns = new Set(uniqueCandidates.flatMap((candidate) => candidate.columns));
-    const hasAutoincrement = createSql.toUpperCase().includes('AUTOINCREMENT');
-
-    const columns: ColumnInfo[] = tableRows.map((row) => ({
-      name: row.name,
-      dataType: row.type,
-      nullable: row.notnull === 0,
-      isPrimaryKey: row.pk > 0,
-      isUniqueKey: uniqueColumns.has(row.name),
-      isAutoIncrement: hasAutoincrement && row.pk > 0,
-    }));
-
-    const readOnly = writableKey.kind === 'none' || objectType === 'view';
+    const readOnlyReason =
+      objectType === 'view'
+        ? writableKey.reason
+        : this.readOnly
+          ? 'This connection is read-only.'
+          : writableKey.kind === 'none'
+            ? (writableKey.reason ?? 'Read-only object.')
+            : undefined;
 
     return {
       schema,
@@ -161,381 +335,23 @@ export class SqliteClient implements DatabaseClient {
       objectType,
       columns,
       writableKey,
-      readOnly,
-      readOnlyReason: readOnly ? writableKey.reason ?? 'Read-only object.' : undefined,
+      readOnly: readOnlyReason !== undefined,
+      readOnlyReason,
     };
   }
 
-  async queryTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<TableQueryResult> {
-    const info = await this.getTableInfo(query.schema, query.table, objectType);
-
-    const allowedColumns = new Set(info.columns.map((column) => column.name));
-    const where = buildFilterClause('sqlite', query, allowedColumns);
-    const order = buildOrderByClause('sqlite', query.sort, allowedColumns);
-
-    const columnSql = info.columns.map((column) => quoteIdentifier('sqlite', column.name));
-    if (info.writableKey.kind === 'rowid') {
-      columnSql.push(`rowid AS ${quoteIdentifier('sqlite', ROWID_ALIAS)}`);
-    }
-
-    const tableSql = quoteQualifiedIdentifier('sqlite', query.schema, query.table);
-    const sql = [
-      `SELECT ${columnSql.join(', ')} FROM ${tableSql}`,
-      where.sql,
-      order,
-      'LIMIT ? OFFSET ?',
-    ]
-      .filter((part) => part.length > 0)
-      .join(' ');
-
-    const params = [...where.params, query.pageSize, query.page * query.pageSize];
-    const rows = await this.withRetry(() => this.all<Record<string, unknown>>(sql, params), 'reading rows');
-
-    const dataRows: RowData[] = rows.map((row) => this.sqliteRowToRowData(row, info));
-
-    let totalCount: number | undefined;
-    if (query.includeCount) {
-      const countSql = [`SELECT COUNT(*) AS totalCount FROM ${tableSql}`, where.sql]
-        .filter((part) => part.length > 0)
-        .join(' ');
-      const countRow = await this.withRetry(
-        () => this.get<{ totalCount: number }>(countSql, where.params),
-        'counting rows',
-      );
-      totalCount = Number(countRow?.totalCount ?? 0);
-    }
-
-    return {
-      info,
-      rows: dataRows,
-      totalCount,
-      page: query.page,
-      pageSize: query.pageSize,
-    };
-  }
-
-  async insertRow(request: InsertRowRequest): Promise<void> {
-    const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
-    }
-
-    const writableColumns = new Set(
-      info.columns.filter((column) => !column.isAutoIncrement).map((column) => column.name),
+  private async primaryKeyOf(schema: string, table: string): Promise<string[]> {
+    const rows: RawValue[][] = await this.host.rows(
+      'SELECT name FROM pragma_table_xinfo(?, ?) WHERE pk > 0 ORDER BY pk',
+      [table, schema],
     );
-    const entries = Object.entries(request.values).filter(([column]) => writableColumns.has(column));
-
-    const tableSql = quoteQualifiedIdentifier('sqlite', request.schema, request.table);
-
-    await this.withRetry(async () => {
-      if (entries.length === 0) {
-        await this.run(`INSERT INTO ${tableSql} DEFAULT VALUES`);
-        return;
-      }
-
-      const columnSql = entries.map(([column]) => quoteIdentifier('sqlite', column)).join(', ');
-      const placeholders = entries.map(() => '?').join(', ');
-      const params = entries.map(([, value]) => value);
-
-      await this.run(`INSERT INTO ${tableSql} (${columnSql}) VALUES (${placeholders})`, params);
-    }, 'inserting row');
+    return rows.map((row) => String(row[0]));
   }
 
-  async updateRows(request: UpdateRowsRequest): Promise<void> {
-    if (request.updates.length === 0) {
-      return;
-    }
-
-    const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
-    }
-
-    const editableColumns = new Set(
-      info.columns.filter((column) => !column.isAutoIncrement).map((column) => column.name),
-    );
-
-    const tableSql = quoteQualifiedIdentifier('sqlite', request.schema, request.table);
-
-    await this.withRetry(async () => {
-      await this.exec('BEGIN IMMEDIATE TRANSACTION');
-      try {
-        for (const update of request.updates) {
-          const entries = Object.entries(update.changes).filter(([column]) => editableColumns.has(column));
-          if (entries.length === 0) {
-            continue;
-          }
-
-          const setSql = entries.map(([column]) => `${quoteIdentifier('sqlite', column)} = ?`).join(', ');
-          const { whereSql, whereParams } = this.buildWhereFromRowKey(update.key);
-          const params = [...entries.map(([, value]) => value), ...whereParams];
-
-          await this.run(`UPDATE ${tableSql} SET ${setSql} WHERE ${whereSql}`, params);
-        }
-        await this.exec('COMMIT');
-      } catch (error) {
-        await this.exec('ROLLBACK');
-        throw error;
-      }
-    }, 'updating rows');
+  /** One operation at a time: they share a connection, and some span a transaction. */
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(work);
+    this.queue = result.catch(() => undefined);
+    return result;
   }
-
-  async deleteRows(request: DeleteRowsRequest): Promise<void> {
-    if (request.keys.length === 0) {
-      return;
-    }
-
-    const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
-    }
-
-    const tableSql = quoteQualifiedIdentifier('sqlite', request.schema, request.table);
-
-    await this.withRetry(async () => {
-      await this.exec('BEGIN IMMEDIATE TRANSACTION');
-      try {
-        for (const key of request.keys) {
-          const { whereSql, whereParams } = this.buildWhereFromRowKey(key);
-          await this.run(`DELETE FROM ${tableSql} WHERE ${whereSql}`, whereParams);
-        }
-        await this.exec('COMMIT');
-      } catch (error) {
-        await this.exec('ROLLBACK');
-        throw error;
-      }
-    }, 'deleting rows');
-  }
-
-  async getDdl(schema: string, objectName: string, objectType: 'table' | 'view'): Promise<string> {
-    const masterSql = `SELECT sql FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master WHERE type = ? AND name = ?`;
-    const row = await this.get<{ sql: string | null }>(masterSql, [objectType, objectName]);
-    let ddl = row?.sql ?? '-- DDL not found in sqlite_master.';
-
-    if (objectType === 'table') {
-      const tableInfoRows = await this.getPragmaTableInfo(schema, objectName);
-      const fkRows = await this.all<Record<string, unknown>>(
-        `PRAGMA ${quoteIdentifier('sqlite', schema)}.foreign_key_list(${toSqliteStringLiteral(objectName)})`,
-      );
-
-      const tableInfoSection = tableInfoRows
-        .map(
-          (item) =>
-            `-- ${item.cid}: ${item.name} ${item.type} notnull=${item.notnull} pk=${item.pk} default=${String(item.dflt_value)}`,
-        )
-        .join('\n');
-      const fkSection = fkRows
-        .map((item) => `-- ${JSON.stringify(item)}`)
-        .join('\n');
-
-      ddl = `${ddl}\n\n-- PRAGMA table_info\n${tableInfoSection || '-- none'}`;
-      ddl = `${ddl}\n\n-- PRAGMA foreign_key_list\n${fkSection || '-- none'}`;
-    }
-
-    return ddl;
-  }
-
-  async executeRaw(sql: string): Promise<RawQueryResult[]> {
-    const statements = splitSqlStatements(sql);
-    const results: RawQueryResult[] = [];
-
-    for (let index = 0; index < statements.length; index += 1) {
-      const statement = statements[index];
-      const started = Date.now();
-
-      if (statementReturnsRows(statement)) {
-        const rows = await this.withRetry(
-          () => this.all<Record<string, unknown>>(statement),
-          'running query',
-        );
-        const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
-        const dataRows = rows.map((row) => columns.map((column) => toScalar(row[column])));
-        results.push({
-          statementIndex: index,
-          columns,
-          rows: dataRows,
-          rowCount: dataRows.length,
-          durationMs: Date.now() - started,
-        });
-      } else {
-        const runResult = await this.withRetry(() => this.run(statement), 'running statement');
-        results.push({
-          statementIndex: index,
-          columns: [],
-          rows: [],
-          rowCount: 0,
-          affectedRows: runResult.changes,
-          lastInsertId: runResult.lastID,
-          durationMs: Date.now() - started,
-        });
-      }
-    }
-
-    return results;
-  }
-
-  private async getPragmaTableInfo(schema: string, table: string): Promise<SqliteTableInfoRow[]> {
-    return this.all<SqliteTableInfoRow>(
-      `PRAGMA ${quoteIdentifier('sqlite', schema)}.table_info(${toSqliteStringLiteral(table)})`,
-    );
-  }
-
-  private async loadUniqueIndexCandidates(
-    schema: string,
-    table: string,
-    tableInfoRows: SqliteTableInfoRow[],
-  ): Promise<UniqueIndexCandidate[]> {
-    const listRows = await this.all<SqliteIndexListRow>(
-      `PRAGMA ${quoteIdentifier('sqlite', schema)}.index_list(${toSqliteStringLiteral(table)})`,
-    );
-
-    const nullableByColumn = new Map(tableInfoRows.map((row) => [row.name, row.notnull === 0]));
-    const uniqueCandidates: UniqueIndexCandidate[] = [];
-
-    for (const row of listRows) {
-      if (row.unique !== 1 || row.partial === 1) {
-        continue;
-      }
-
-      const indexRows = await this.all<SqliteIndexInfoRow>(
-        `PRAGMA ${quoteIdentifier('sqlite', schema)}.index_info(${toSqliteStringLiteral(row.name)})`,
-      );
-
-      const columns = indexRows
-        .sort((a, b) => a.seqno - b.seqno)
-        .map((entry) => entry.name)
-        .filter((column): column is string => Boolean(column));
-
-      if (columns.length === 0) {
-        continue;
-      }
-
-      const nullable = columns.some((column) => nullableByColumn.get(column) !== false);
-      uniqueCandidates.push({ columns, nullable });
-    }
-
-    return uniqueCandidates;
-  }
-
-  private sqliteRowToRowData(row: Record<string, unknown>, tableInfo: TableInfo): RowData {
-    const values: Record<string, Scalar> = {};
-    for (const column of tableInfo.columns) {
-      values[column.name] = toScalar(row[column.name]);
-    }
-
-    let key: RowKey | null = null;
-    if (tableInfo.writableKey.kind === 'rowid') {
-      key = {
-        kind: 'rowid',
-        values: { rowid: toScalar(row[ROWID_ALIAS]) },
-      };
-    } else if (tableInfo.writableKey.kind === 'primary' || tableInfo.writableKey.kind === 'unique') {
-      const keyValues: Record<string, Scalar> = {};
-      for (const column of tableInfo.writableKey.columns) {
-        keyValues[column] = toScalar(row[column]);
-      }
-      key = { kind: tableInfo.writableKey.kind, values: keyValues };
-    }
-
-    return { values, key };
-  }
-
-  private buildWhereFromRowKey(key: RowKey): { whereSql: string; whereParams: Scalar[] } {
-    if (key.kind === 'rowid') {
-      return { whereSql: 'rowid = ?', whereParams: [key.values.rowid ?? null] };
-    }
-
-    const entries = Object.entries(key.values);
-    if (entries.length === 0) {
-      throw new Error('Cannot modify row without a row key.');
-    }
-
-    const whereSql = entries.map(([column]) => `${quoteIdentifier('sqlite', column)} = ?`).join(' AND ');
-    return {
-      whereSql,
-      whereParams: entries.map(([, value]) => value ?? null),
-    };
-  }
-
-  private async withRetry<T>(operation: () => Promise<T>, actionName: string): Promise<T> {
-    const maxAttempts = 5;
-    let delayMs = 50;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        return await operation();
-      } catch (error) {
-        if (!isLockedSqliteError(error) || attempt === maxAttempts) {
-          if (isLockedSqliteError(error)) {
-            throw new Error(
-              `SQLite database is locked after ${maxAttempts} attempts while ${actionName}. Close other writers and retry.`,
-            );
-          }
-          throw error;
-        }
-
-        await sleep(delayMs);
-        delayMs *= 2;
-      }
-    }
-
-    throw new Error('Unexpected retry flow.');
-  }
-
-  // node:sqlite is synchronous; these wrappers preserve the async signatures
-  // the rest of the client (and its retry loop) is written against.
-
-  private async all<T>(sql: string, params: unknown[] = []): Promise<T[]> {
-    return this.db.prepare(sql).all(...params.map(toBindValue)) as T[];
-  }
-
-  private async get<T>(sql: string, params: unknown[] = []): Promise<T | undefined> {
-    return this.db.prepare(sql).get(...params.map(toBindValue)) as T | undefined;
-  }
-
-  private async run(sql: string, params: unknown[] = []): Promise<SqliteRunResult> {
-    const result = this.db.prepare(sql).run(...params.map(toBindValue));
-    return {
-      lastID: Number(result.lastInsertRowid),
-      changes: Number(result.changes),
-    };
-  }
-
-  private async exec(sql: string): Promise<void> {
-    this.db.exec(sql);
-  }
-}
-
-/** What node:sqlite accepts as a bound parameter. */
-type SqliteBindValue = null | number | bigint | string | Uint8Array;
-
-/**
- * node:sqlite binds only null/number/bigint/string/Uint8Array; the UI's edit
- * pipeline also produces booleans (and undefined for absent values), which
- * sqlite3 used to coerce. Coerce them the same way here.
- */
-function toBindValue(value: unknown): SqliteBindValue {
-  if (value === undefined || value === null) {
-    return null;
-  }
-  if (typeof value === 'boolean') {
-    return value ? 1 : 0;
-  }
-  if (
-    typeof value === 'number' ||
-    typeof value === 'bigint' ||
-    typeof value === 'string' ||
-    value instanceof Uint8Array
-  ) {
-    return value;
-  }
-  return String(value);
-}
-
-function toSqliteStringLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

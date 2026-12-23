@@ -1,10 +1,10 @@
-import * as fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import * as mysql from 'mysql2/promise';
-import { RowDataPacket } from 'mysql2';
+import { HostTrust } from '../ssh/hostTrust';
+import { SshTunnel, openSshTunnel } from '../ssh/tunnel';
 import { ConnectionInput } from '../types';
-import { buildMySqlConnectionOptions, MySqlTarget } from './mysqlClient';
-import { openSshTunnel, SshTunnel } from './sshTunnel';
+import { toUserError } from '../userError';
+import { MySqlTarget, buildMySqlConnectionOptions } from './mysqlOptions';
+import { SqliteProcess } from './sqliteProcess';
 
 export interface TestConnectionResult {
   ok: boolean;
@@ -18,8 +18,9 @@ export interface TestConnectionResult {
  */
 export async function testConnection(
   input: ConnectionInput,
+  hostTrust: HostTrust,
   resolveStoredPassword: () => Promise<string | undefined>,
-  resolveStoredSshSecret: () => Promise<string | undefined> = () => Promise.resolve(undefined),
+  resolveStoredSshSecret: () => Promise<string | undefined>,
 ): Promise<TestConnectionResult> {
   try {
     if (input.type === 'sqlite') {
@@ -27,25 +28,14 @@ export async function testConnection(
       return { ok: true, message: `Connected — SQLite ${version}.` };
     }
 
-    const password =
-      typeof input.password === 'string' && input.password.length > 0
-        ? input.password
-        : input.id
-          ? await resolveStoredPassword()
-          : undefined;
-
+    const password = input.password || (input.id ? await resolveStoredPassword() : undefined);
     let tunnel: SshTunnel | undefined;
     let target: MySqlTarget = input;
 
     if (input.sshTunnel?.enabled) {
-      const sshSecret =
-        typeof input.sshPassword === 'string' && input.sshPassword.length > 0
-          ? input.sshPassword
-          : input.id
-            ? await resolveStoredSshSecret()
-            : undefined;
-      tunnel = await openSshTunnel(input.sshTunnel, input.host, input.port, sshSecret);
-      target = { ...input, host: '127.0.0.1', port: tunnel.localPort };
+      const sshSecret = input.sshPassword || (input.id ? await resolveStoredSshSecret() : undefined);
+      tunnel = await openSshTunnel(input.sshTunnel, input.host, input.port, sshSecret, hostTrust);
+      target = { ...input, host: '127.0.0.1', port: tunnel.localPort, tunnelledHost: input.host };
     }
 
     try {
@@ -58,8 +48,7 @@ export async function testConnection(
       await tunnel?.dispose();
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error.';
-    return { ok: false, message };
+    return { ok: false, message: toUserError(error).message };
   }
 }
 
@@ -70,7 +59,7 @@ async function testMySql(input: MySqlTarget, password: string | undefined): Prom
   });
 
   try {
-    const [rows] = await connection.query<RowDataPacket[]>('SELECT VERSION() AS version');
+    const [rows] = await connection.query<mysql.RowDataPacket[]>('SELECT VERSION() AS version');
     return String(rows[0]?.version ?? 'unknown version');
   } finally {
     await connection.end().catch(() => connection.destroy());
@@ -78,18 +67,11 @@ async function testMySql(input: MySqlTarget, password: string | undefined): Prom
 }
 
 async function testSqlite(filePath: string): Promise<string> {
-  if (!filePath) {
-    throw new Error('SQLite database file is required.');
-  }
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`SQLite database file not found: ${filePath}`);
-  }
-
-  const db = new DatabaseSync(filePath, { readOnly: true });
+  const host = await SqliteProcess.open(filePath, true);
   try {
-    const row = db.prepare('SELECT sqlite_version() AS version').get() as { version?: string } | undefined;
-    return String(row?.version ?? 'unknown version');
+    const [[version]] = await host.rows('SELECT sqlite_version()');
+    return String(version);
   } finally {
-    db.close();
+    host.close(new Error('Done.'));
   }
 }

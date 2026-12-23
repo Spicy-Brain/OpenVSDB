@@ -17,6 +17,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     connections: [],
     tree: [],
     folders: [],
+    // Databases found in .env files that have no connection yet.
+    suggestions: [],
     selectedObject: persisted.selectedObject || null,
     filterTerm: persisted.filterTerm || '',
     collapsedSchemas: new Set(persisted.collapsedSchemas || []),
@@ -27,6 +29,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       visible: false,
       mode: 'add',
       editingId: undefined,
+      // Whether the read-only box still follows the environment.
+      readOnlyFollows: true,
     },
   };
 
@@ -93,6 +97,9 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
                 <span id="envPreview" class="envBadge" hidden></span>
               </div>
             </label>
+            <label class="checkboxField" title="The database refuses every change made through this connection.">
+              <input id="connectionReadOnly" type="checkbox" /> Read-only
+            </label>
           </div>
 
           <div id="sqliteFields" class="fieldStack">
@@ -123,9 +130,10 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
               </label>
             </div>
 
-            <label class="checkboxField" title="Sends the password as clear text over the (ideally TLS-secured) connection — required by LDAP/PAM-backed MySQL servers.">
+            <label class="checkboxField" title="Sends the password as clear text over the (ideally TLS-secured) connection — required by LDAP/PAM-backed MySQL servers, and by MySQL 8 logins to a remote server without SSL.">
               <input id="mysqlAllowClearText" type="checkbox" /> Allow cleartext authentication
             </label>
+            <div id="clearTextWarning" class="warning" hidden>Without SSL or an SSH tunnel, the password travels unencrypted and anyone on the network can read it.</div>
 
             <details class="formDetails">
               <summary>SSL (optional)</summary>
@@ -135,6 +143,9 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
                 </label>
                 <label class="checkboxField">
                   <input id="mysqlSslRejectUnauthorized" type="checkbox" checked /> Reject Unauthorized
+                </label>
+                <label class="checkboxField" title="Refuses a valid certificate that belongs to another server. The certificates MySQL generates for itself carry no server name, so turn this off for them.">
+                  <input id="mysqlSslVerifyServerName" type="checkbox" checked /> Check server name
                 </label>
                 <label>CA path
                   <input id="mysqlSslCaPath" placeholder="/path/to/ca.pem" />
@@ -208,6 +219,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
           </div>
           <button id="btnNewFolder" class="iconBtn" title="New folder" aria-label="New folder"><i class="codicon codicon-new-folder" aria-hidden="true"></i></button>
         </div>
+        <div id="suggestions" class="tree"></div>
         <div id="connectionTree" class="tree"></div>
       </section>
 
@@ -223,6 +235,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     connectionType: document.getElementById('connectionType'),
     connectionName: document.getElementById('connectionName'),
     connectionEnvironment: document.getElementById('connectionEnvironment'),
+    connectionReadOnly: document.getElementById('connectionReadOnly'),
     envPreview: document.getElementById('envPreview'),
     sshEnabled: document.getElementById('sshEnabled'),
     sshHost: document.getElementById('sshHost'),
@@ -243,18 +256,22 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     mysqlPassword: document.getElementById('mysqlPassword'),
     mysqlDatabase: document.getElementById('mysqlDatabase'),
     mysqlAllowClearText: document.getElementById('mysqlAllowClearText'),
+    clearTextWarning: document.getElementById('clearTextWarning'),
     mysqlSslEnabled: document.getElementById('mysqlSslEnabled'),
     mysqlSslRejectUnauthorized: document.getElementById('mysqlSslRejectUnauthorized'),
+    mysqlSslVerifyServerName: document.getElementById('mysqlSslVerifyServerName'),
     mysqlSslCaPath: document.getElementById('mysqlSslCaPath'),
     mysqlSslCertPath: document.getElementById('mysqlSslCertPath'),
     mysqlSslKeyPath: document.getElementById('mysqlSslKeyPath'),
     mysqlSslServerName: document.getElementById('mysqlSslServerName'),
     clearPasswordWrap: document.getElementById('clearPasswordWrap'),
     mysqlClearPassword: document.getElementById('mysqlClearPassword'),
+    suggestions: document.getElementById('suggestions'),
     connectionTree: document.getElementById('connectionTree'),
     objectFilter: document.getElementById('objectFilter'),
     btnNewFolder: document.getElementById('btnNewFolder'),
     btnTestConnection: document.getElementById('btnTestConnection'),
+    btnSaveConnection: document.getElementById('btnSaveConnection'),
     testConnectionStatus: document.getElementById('testConnectionStatus'),
     statusBar: document.getElementById('statusBar'),
   };
@@ -272,7 +289,18 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     sendRequest('testConnection', { connection: collectConnectionInput() });
   });
   elements.btnNewFolder.addEventListener('click', () => sendRequest('createFolder'));
-  elements.connectionEnvironment.addEventListener('change', updateEnvPreview);
+  elements.connectionEnvironment.addEventListener('change', () => {
+    updateEnvPreview();
+    if (state.connectionForm.readOnlyFollows) {
+      elements.connectionReadOnly.checked = elements.connectionEnvironment.value === 'prod';
+    }
+  });
+  elements.connectionReadOnly.addEventListener('change', () => {
+    state.connectionForm.readOnlyFollows = false;
+  });
+  for (const box of [elements.mysqlAllowClearText, elements.mysqlSslEnabled, elements.sshEnabled]) {
+    box.addEventListener('change', updateClearTextWarning);
+  }
   elements.objectFilter.value = state.filterTerm;
   elements.objectFilter.addEventListener('input', () => {
     state.filterTerm = elements.objectFilter.value;
@@ -356,6 +384,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         state.tree = message.tree;
         state.connections = message.connections;
         state.folders = message.folders || [];
+        state.suggestions = message.suggestions || [];
+        renderSuggestions();
         renderConnectionTree();
         break;
 
@@ -363,6 +393,14 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         if (message.filePath) {
           elements.sqliteFilePath.value = message.filePath;
         }
+        break;
+
+      case 'connectionSaved':
+        hideConnectionForm();
+        break;
+
+      case 'operationCancelled':
+        elements.btnSaveConnection.disabled = false;
         break;
 
       case 'triggerAddConnection':
@@ -386,6 +424,14 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         break;
 
       case 'error':
+        if (state.connectionForm.visible) {
+          // The form covers the status bar, and still has what was typed.
+          elements.btnSaveConnection.disabled = false;
+          elements.btnTestConnection.disabled = false;
+          elements.testConnectionStatus.hidden = false;
+          elements.testConnectionStatus.classList.add('error');
+          elements.testConnectionStatus.textContent = message.message;
+        }
         showStatus(message.message, true);
         if (message.details) {
           console.error(message.details);
@@ -413,6 +459,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     elements.clearPasswordWrap.hidden = mode !== 'edit';
     elements.clearSshPasswordWrap.hidden = mode !== 'edit';
     elements.btnTestConnection.disabled = false;
+    elements.btnSaveConnection.disabled = false;
     elements.testConnectionStatus.hidden = true;
     elements.testConnectionStatus.textContent = '';
     elements.testConnectionStatus.classList.remove('error', 'success');
@@ -421,6 +468,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       elements.connectionType.value = 'sqlite';
       elements.connectionName.value = '';
       elements.connectionEnvironment.value = '';
+      elements.connectionReadOnly.checked = false;
+      state.connectionForm.readOnlyFollows = true;
       elements.sqliteFilePath.value = '';
       elements.mysqlHost.value = '127.0.0.1';
       elements.mysqlPort.value = '3306';
@@ -430,6 +479,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       elements.mysqlAllowClearText.checked = false;
       elements.mysqlSslEnabled.checked = false;
       elements.mysqlSslRejectUnauthorized.checked = true;
+      elements.mysqlSslVerifyServerName.checked = true;
       elements.mysqlSslCaPath.value = '';
       elements.mysqlSslCertPath.value = '';
       elements.mysqlSslKeyPath.value = '';
@@ -451,6 +501,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     elements.connectionType.value = connection.type;
     elements.connectionName.value = connection.name;
     elements.connectionEnvironment.value = connection.environment || '';
+    elements.connectionReadOnly.checked = connection.readOnly ?? connection.environment === 'prod';
+    state.connectionForm.readOnlyFollows = connection.readOnly === undefined;
 
     if (connection.type === 'sqlite') {
       elements.sqliteFilePath.value = connection.filePath;
@@ -466,6 +518,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         connection.ssl && connection.ssl.rejectUnauthorized !== undefined
           ? Boolean(connection.ssl.rejectUnauthorized)
           : true;
+      elements.mysqlSslVerifyServerName.checked = connection.ssl?.verifyServerName !== false;
       elements.mysqlSslCaPath.value = connection.ssl && connection.ssl.caPath ? connection.ssl.caPath : '';
       elements.mysqlSslCertPath.value =
         connection.ssl && connection.ssl.certPath ? connection.ssl.certPath : '';
@@ -499,6 +552,12 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     const isSqlite = elements.connectionType.value === 'sqlite';
     elements.sqliteFields.hidden = !isSqlite;
     elements.mysqlFields.hidden = isSqlite;
+    updateClearTextWarning();
+  }
+
+  function updateClearTextWarning() {
+    elements.clearTextWarning.hidden =
+      !elements.mysqlAllowClearText.checked || elements.mysqlSslEnabled.checked || elements.sshEnabled.checked;
   }
 
   // Live badge next to the Environment select, showing the colour the tree
@@ -516,6 +575,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
 
   function collectConnectionInput() {
     const environment = elements.connectionEnvironment.value || undefined;
+    // Left alone, the box stays tied to the environment.
+    const readOnly = state.connectionForm.readOnlyFollows ? undefined : elements.connectionReadOnly.checked;
 
     if (elements.connectionType.value === 'sqlite') {
       return {
@@ -523,6 +584,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         type: 'sqlite',
         name: elements.connectionName.value.trim(),
         environment,
+        readOnly,
         filePath: elements.sqliteFilePath.value.trim(),
       };
     }
@@ -533,6 +595,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       type: 'mysql',
       name: elements.connectionName.value.trim(),
       environment,
+      readOnly,
       host: elements.mysqlHost.value.trim(),
       port: Number(elements.mysqlPort.value || 3306),
       user: elements.mysqlUser.value.trim(),
@@ -556,6 +619,7 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         ? {
             enabled: true,
             rejectUnauthorized: elements.mysqlSslRejectUnauthorized.checked,
+            verifyServerName: elements.mysqlSslVerifyServerName.checked,
             caPath: normalizeOptional(elements.mysqlSslCaPath.value),
             certPath: normalizeOptional(elements.mysqlSslCertPath.value),
             keyPath: normalizeOptional(elements.mysqlSslKeyPath.value),
@@ -573,7 +637,45 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       mode: state.connectionForm.mode,
       connection: collectConnectionInput(),
     });
-    hideConnectionForm();
+    // Closed by `connectionSaved`; an error leaves it open to be corrected.
+    elements.btnSaveConnection.disabled = true;
+  }
+
+  /** Cards for the databases of Laravel projects in the workspace. */
+  function renderSuggestions() {
+    elements.suggestions.hidden = state.suggestions.length === 0;
+    elements.suggestions.replaceChildren(
+      ...state.suggestions.map((suggestion) => {
+        const card = document.createElement('div');
+        card.className = 'suggestion';
+        card.innerHTML =
+          '<div class="suggestionText">' +
+          `<strong>${escapeHtml(suggestion.name)}</strong>` +
+          `<span class="muted">${escapeHtml(suggestion.detail)}</span>` +
+          '<span class="muted">Found in a .env file of this workspace</span>' +
+          '</div>';
+        const actions = document.createElement('div');
+        actions.className = 'inlineButtons';
+        const add = document.createElement('button');
+        add.className = 'small';
+        add.textContent = 'Add';
+        add.setAttribute('aria-label', `Add connection ${suggestion.name}`);
+        add.addEventListener('click', () => {
+          add.disabled = true;
+          showStatus(`Connecting to ${suggestion.name}…`);
+          sendRequest('addSuggestion', { id: suggestion.id });
+        });
+        const dismiss = document.createElement('button');
+        dismiss.className = 'iconBtn';
+        dismiss.title = 'Dismiss';
+        dismiss.setAttribute('aria-label', `Dismiss ${suggestion.name}`);
+        dismiss.innerHTML = '<i class="codicon codicon-close" aria-hidden="true"></i>';
+        dismiss.addEventListener('click', () => sendRequest('dismissSuggestion', { id: suggestion.id }));
+        actions.append(add, dismiss);
+        card.append(actions);
+        return card;
+      }),
+    );
   }
 
   function renderConnectionTree() {
@@ -658,11 +760,15 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
             connection.environment === 'prod' ? 'production' : connection.environment,
           )}</span>`
         : '';
+      const lock = connection.readOnly
+        ? '<i class="codicon codicon-lock" title="Read-only" role="img" aria-label="Read-only"></i>'
+        : '';
       title.innerHTML =
+        '<span class="treeLabel">' +
         `<i class="codicon ${connectionIcon}" aria-hidden="true"></i>` +
-        `<span class="treeName">${escapeHtml(connection.name)}</span>` +
-        envBadge +
-        `<span class="treeType">${escapeHtml(connection.connectionType)}</span>`;
+        `<span class="treeName" title="${escapeHtml(connection.name)}">${escapeHtml(connection.name)}</span>` +
+        `${lock}</span>` +
+        `<span class="treeTags">${envBadge}<span class="treeType">${escapeHtml(connection.connectionType)}</span></span>`;
       header.appendChild(title);
 
       const status = document.createElement('span');
@@ -719,13 +825,15 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         menuItems.push({
           label: 'New query',
           icon: 'codicon-terminal',
-          onSelect: () => sendRequest('openQueryPanel', { connectionId: connection.connectionId }),
+          onSelect: () => sendRequest('newQuery', { connectionId: connection.connectionId }),
         });
-        menuItems.push({
-          label: 'Import SQL file…',
-          icon: 'codicon-cloud-upload',
-          onSelect: () => sendRequest('importSql', { connectionId: connection.connectionId }),
-        });
+        if (!connection.readOnly) {
+          menuItems.push({
+            label: 'Import SQL file…',
+            icon: 'codicon-cloud-upload',
+            onSelect: () => sendRequest('importSql', { connectionId: connection.connectionId }),
+          });
+        }
         menuItems.push({
           label: 'Export database…',
           icon: 'codicon-desktop-download',

@@ -7,12 +7,14 @@ import {
   FolderMeta,
   InsertRowRequest,
   FilterSpec,
-  RawQueryResult,
   RowData,
+  Scalar,
   SortSpec,
   TableInfo,
+  TableRelations,
   UpdateRowsRequest,
 } from '../types';
+import type { SuggestedConnection } from '../laravel/envSuggestions';
 
 export interface RequestBase {
   requestId: string;
@@ -49,7 +51,10 @@ export type SidebarWebviewRequest =
   | ({ kind: 'selectConnectionForEdit'; connectionId: string } & RequestBase)
   | ({ kind: 'exportDatabase'; connectionId: string } & RequestBase)
   | ({ kind: 'importSql'; connectionId: string } & RequestBase)
-  | ({ kind: 'openQueryPanel'; connectionId: string } & RequestBase)
+  | ({ kind: 'newQuery'; connectionId: string } & RequestBase)
+  /** Save the connection found in a project's .env. */
+  | ({ kind: 'addSuggestion'; id: string } & RequestBase)
+  | ({ kind: 'dismissSuggestion'; id: string } & RequestBase)
   | ({ kind: 'testConnection'; connection: ConnectionInput } & RequestBase);
 
 export interface EventBase {
@@ -62,7 +67,12 @@ export type SidebarExtensionEvent =
       tree: ConnectionTreeNode[];
       connections: ConnectionMeta[];
       folders: FolderMeta[];
+      suggestions: SuggestedConnection[];
     } & EventBase)
+  /** The form's values were valid and are stored; it can close. */
+  | ({ kind: 'connectionSaved' } & EventBase)
+  /** The user declined a confirmation. */
+  | ({ kind: 'operationCancelled' } & EventBase)
   | ({ kind: 'sqliteFilePicked'; filePath?: string } & EventBase)
   | ({ kind: 'connectionSelectedForEdit'; connection: ConnectionMeta } & EventBase)
   | ({ kind: 'triggerAddConnection' } & EventBase)
@@ -83,11 +93,17 @@ export type TablePanelRequest =
     } & RequestBase)
   | ({ kind: 'insertRow'; payload: InsertRowRequest } & RequestBase)
   | ({ kind: 'duplicateRow'; row: RowData } & RequestBase)
+  /** Ask for the SQL that `updateRows` would run with the same payload. */
+  | ({ kind: 'previewUpdates'; payload: UpdateRowsRequest } & RequestBase)
   | ({ kind: 'updateRows'; payload: UpdateRowsRequest } & RequestBase)
   | ({ kind: 'deleteRows'; payload: DeleteRowsRequest } & RequestBase)
+  /** Follow a foreign key to the rows on its other side. */
+  | ({ kind: 'openRelated'; schema: string; table: string; filters: FilterSpec[] } & RequestBase)
   | ({ kind: 'viewDdl' } & RequestBase)
   | ({ kind: 'openDdlInEditor'; title: string; ddl: string } & RequestBase)
   | ({ kind: 'exportTable'; selection: RowData[] } & RequestBase);
+
+export type TableMutation = 'insert' | 'duplicate' | 'update' | 'delete';
 
 export type TablePanelEvent =
   | ({
@@ -95,14 +111,20 @@ export type TablePanelEvent =
       connectionId: string;
       environment?: ConnectionEnvironment;
       info: TableInfo;
+      relations: TableRelations;
       rows: RowData[];
       page: number;
       pageSize: number;
+      /** Set when already known; otherwise a `tableCount` event follows. */
       totalCount?: number;
       sort?: SortSpec[];
       filters?: FilterSpec[];
       where?: string;
+      /** Nobody asked for this in the panel, so it must not disturb typing. */
+      background: boolean;
     } & EventBase)
+  /** Without `totalCount`, counting took too long. */
+  | ({ kind: 'tableCount'; totalCount?: number } & EventBase)
   | ({
       kind: 'ddl';
       connectionId: string;
@@ -111,54 +133,83 @@ export type TablePanelEvent =
       objectType: 'table' | 'view';
       ddl: string;
     } & EventBase)
-  | ({ kind: 'mutationApplied'; message: string } & EventBase)
+  | ({ kind: 'updatePreview'; statements: string[] } & EventBase)
+  | ({ kind: 'mutationApplied'; mutation: TableMutation; message: string } & EventBase)
+  /** The user declined a confirmation. */
+  | ({ kind: 'operationCancelled' } & EventBase)
   | ({ kind: 'info'; message: string } & EventBase)
   | ({ kind: 'error'; message: string; details?: string } & EventBase);
 
-/** How one column of an editable query result maps back to its table. */
+/** One column of an editable query result; null in its place = read-only. */
 export interface QueryEditableColumn {
-  name: string;
-  /** False for key columns, auto-increments, and expressions/aliases. */
-  editable: boolean;
-  nullable?: boolean;
-  dataType?: string;
+  dataType: string;
+  nullable: boolean;
+  isBinary: boolean;
 }
 
-/**
- * Attached to a query result when the statement was a simple single-table
- * SELECT whose rows can be updated in place. Aligned by index with
- * `queryResults.results`; null = read-only result.
- */
-export interface QueryEditableInfo {
-  schema: string;
-  table: string;
-  keyKind: 'primary' | 'unique' | 'rowid';
-  keyColumns: string[];
-  columns: QueryEditableColumn[];
+/** One result of a console run, as shown in the results panel. */
+export interface QueryResultView {
+  /** Position in the script, for "Statement 3". */
+  statementIndex: number;
+  sql: string;
+  columns: string[];
+  rows: Scalar[][];
+  rowCount: number;
+  truncated: boolean;
+  affectedRows?: number;
+  lastInsertId?: Scalar;
+  durationMs: number;
+  /** Set when the rows can be edited in place. */
+  editable?: {
+    table: string;
+    columns: Array<QueryEditableColumn | null>;
+    /** Rows whose key is NULL and that therefore cannot be edited. */
+    lockedRows: number[];
+  };
+}
+
+/** Changes to one result row, by column index. */
+export interface QueryRowEdit {
+  rowIndex: number;
+  changes: Record<number, Scalar>;
 }
 
 export type QueryPanelRequest =
   | ({ kind: 'ready' } & RequestBase)
-  | ({ kind: 'runQuery'; sql: string } & RequestBase)
-  | ({ kind: 'updateQueryRows'; payload: UpdateRowsRequest } & RequestBase)
-  | ({ kind: 'pickQueryHistory' } & RequestBase)
-  | ({ kind: 'exportResults'; statementIndex: number } & RequestBase);
+  | ({ kind: 'cancelQuery' } & RequestBase)
+  | ({ kind: 'runAgain' } & RequestBase)
+  | ({ kind: 'commit' } & RequestBase)
+  | ({ kind: 'rollback' } & RequestBase)
+  | ({ kind: 'setRowLimit'; rowLimit: number } & RequestBase)
+  | ({ kind: 'showSource' } & RequestBase)
+  | ({ kind: 'previewEdits'; runId: number; resultIndex: number; edits: QueryRowEdit[] } & RequestBase)
+  | ({ kind: 'applyEdits'; runId: number; resultIndex: number; edits: QueryRowEdit[] } & RequestBase)
+  | ({ kind: 'exportResult'; runId: number; resultIndex: number } & RequestBase);
 
 export type QueryPanelEvent =
   | ({
-      kind: 'queryConfig';
+      kind: 'consoleState';
+      /** File name of the SQL document the results belong to. */
+      source: string;
       connectionName: string;
       dialect: 'mysql' | 'sqlite';
       environment?: ConnectionEnvironment;
-      /** Results-only panels (bound .sql editors) hide the inline editor. */
-      hideEditor?: boolean;
+      readOnly: boolean;
+      rowLimit: number;
+      running: boolean;
+      transactionOpen: boolean;
     } & EventBase)
   | ({
       kind: 'queryResults';
-      results: RawQueryResult[];
-      editable?: (QueryEditableInfo | null)[];
+      /** Requests about these results repeat it, so none hits newer ones. */
+      runId: number;
+      results: QueryResultView[];
+      /** Where and why the script stopped; `results` holds what ran before. */
+      error?: { message: string; sql: string; line: number; cancelled: boolean };
     } & EventBase)
-  | ({ kind: 'insertSql'; sql: string } & EventBase)
-  | ({ kind: 'mutationApplied'; message: string } & EventBase)
+  | ({ kind: 'updatePreview'; runId: number; resultIndex: number; statements: string[] } & EventBase)
+  /** The edited cells as stored by the database. */
+  | ({ kind: 'editsApplied'; runId: number; resultIndex: number; rows: QueryRowEdit[] } & EventBase)
+  | ({ kind: 'operationCancelled' } & EventBase)
   | ({ kind: 'info'; message: string } & EventBase)
   | ({ kind: 'error'; message: string; details?: string } & EventBase);

@@ -55,6 +55,12 @@ textarea {
   flex-wrap: wrap;
 }
 
+#tableControls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
 .toolbarTitle {
   display: flex;
   flex-direction: column;
@@ -419,6 +425,27 @@ body[data-surface='sidebar'] .modalContent {
   gap: var(--space-3);
 }
 
+.suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed color-mix(in srgb, var(--accent) 60%, transparent);
+  border-radius: 8px;
+}
+
+.suggestionText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.suggestion .inlineButtons {
+  flex-wrap: nowrap;
+}
+
 .treeConnection {
   position: relative;
   border: 1px solid var(--panel-border);
@@ -578,6 +605,29 @@ body[data-surface='sidebar'] .modalContent {
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  overflow: hidden;
+}
+
+/* The name comes first: badge and type move to a second line rather than
+   squeeze it out of a narrow sidebar. */
+.treeConnectionHeader .treeTitle {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.treeLabel,
+.treeTags {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* What does not fit wraps out of sight instead of being cut in half. */
+.treeTags {
+  flex-wrap: wrap;
+  height: 16px;
   overflow: hidden;
 }
 
@@ -1040,11 +1090,14 @@ body[data-surface='panel'] .cellInput {
   background: color-mix(in srgb, var(--vscode-editor-background) 92%, transparent);
 }
 
-body[data-surface='panel'] .ddl {
+body[data-surface='panel'] .panel .ddl {
   max-height: 35vh;
 }
 
 .aggregate {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
   padding: var(--space-2) var(--space-1) 0;
   font-variant-numeric: tabular-nums;
   line-height: 1.7;
@@ -1076,25 +1129,31 @@ body[data-surface='panel'] .ddl {
 }
 
 .status.error {
-  color: #ffb5b5;
+  color: var(--vscode-errorForeground, #f14c4c);
 }
 
 .status.success {
   color: var(--vscode-testing-iconPassed, #3fb950);
 }
 
-/* Query panel */
+/* Results panel */
 .queryRoot {
   height: 100vh;
 }
 
-.sqlEditor {
-  font-family: var(--vscode-editor-font-family, monospace);
-  font-size: 13px;
-  line-height: 1.5;
-  min-height: 140px;
-  resize: vertical;
-  tab-size: 2;
+.rowLimit {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.transactionBar {
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 16%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 45%, transparent);
+}
+
+.transactionBar .codicon {
+  color: var(--vscode-editorWarning-foreground, #cca700);
 }
 
 .queryResults {
@@ -1110,6 +1169,23 @@ body[data-surface='panel'] .ddl {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+  flex: 0 0 auto;
+}
+
+.resultGrid {
+  /* Header, the rows, and a horizontal scrollbar. */
+  height: calc((max(var(--rows, 1), 1) + 1) * 28px + 22px);
+}
+
+.queryResults.single .resultSection {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.queryResults.single .resultGrid {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
 }
 
 .resultHeader {
@@ -1119,13 +1195,32 @@ body[data-surface='panel'] .ddl {
   gap: var(--space-2);
 }
 
+.resultCaption {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.resultSql {
+  margin: 0;
+  font-family: var(--vscode-editor-font-family, monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .resultMeta {
   font-size: 11px;
   color: var(--vscode-descriptionForeground);
   font-variant-numeric: tabular-nums;
 }
 
-.resultSummary {
+.resultSummary,
+.resultError {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 0 auto;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--panel-border);
   border-radius: 6px;
@@ -1133,9 +1228,83 @@ body[data-surface='panel'] .ddl {
   font-variant-numeric: tabular-nums;
 }
 
-.queryHint {
-  font-size: 11px;
+.resultError {
+  gap: var(--space-2);
+  border-color: var(--danger);
+}
+
+.resultError .resultSql {
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
+}
+
+/* Dialogs. `display` only while open, or a closed dialog would show. */
+.modalDialog {
+  width: min(600px, 92vw);
+  max-height: 90vh;
+  padding: 0;
+  color: var(--vscode-foreground);
+  background: var(--vscode-editorWidget-background);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+}
+
+.modalDialog.previewDialog {
+  width: min(820px, 92vw);
+}
+
+.modalDialog.production {
+  border-color: var(--danger);
+}
+
+.modalDialog[open] {
+  display: flex;
+}
+
+.modalDialog:modal {
+  overscroll-behavior: contain;
+}
+
+.modalDialog::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.dialogBody {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.dialogBody h1 {
+  font-size: 15px;
+}
+
+.dialogBody p {
+  margin: 0;
   color: var(--vscode-descriptionForeground);
+}
+
+.dialogBody .ddl {
+  font-family: var(--vscode-editor-font-family, monospace);
+  max-height: 55vh;
+}
+
+.dialogBody .fieldStack {
+  overflow: auto;
+}
+
+.dialogBody .status:empty {
+  display: none;
+}
+
+.dialogBody .actions {
+  justify-content: flex-end;
 }
 
 .modal {
@@ -1160,12 +1329,6 @@ body[data-surface='panel'] .ddl {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.rowModalField {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
 }
 
 @media (max-width: 800px) {

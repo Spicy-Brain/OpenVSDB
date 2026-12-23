@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
 import {
   ConnectionInput,
   ConnectionMeta,
@@ -83,7 +83,7 @@ export class ConnectionStore {
 
   async createFolder(name: string): Promise<FolderMeta> {
     const folders = await this.listFolders();
-    const folder: FolderMeta = { id: uuidv4(), name };
+    const folder: FolderMeta = { id: randomUUID(), name };
     await this.context.globalState.update(FOLDERS_STATE_KEY, [...folders, folder]);
     return folder;
   }
@@ -123,7 +123,7 @@ export class ConnectionStore {
 
   private async upsertMySqlConnection(input: MySqlConnectionInput): Promise<MySqlConnectionMeta> {
     const items = await this.listConnections();
-    const id = input.id ?? uuidv4();
+    const id = input.id ?? randomUUID();
 
     const meta: MySqlConnectionMeta = {
       id,
@@ -132,6 +132,7 @@ export class ConnectionStore {
       // Editing a connection must not eject it from its folder.
       folderId: items.find((item) => item.id === id)?.folderId,
       environment: input.environment,
+      readOnly: input.readOnly,
       host: input.host,
       port: input.port,
       user: input.user,
@@ -160,7 +161,7 @@ export class ConnectionStore {
 
   private async upsertSqliteConnection(input: SqliteConnectionInput): Promise<SqliteConnectionMeta> {
     const items = await this.listConnections();
-    const id = input.id ?? uuidv4();
+    const id = input.id ?? randomUUID();
 
     const meta: SqliteConnectionMeta = {
       id,
@@ -168,6 +169,7 @@ export class ConnectionStore {
       name: input.name,
       folderId: items.find((item) => item.id === id)?.folderId,
       environment: input.environment,
+      readOnly: input.readOnly,
       filePath: input.filePath,
     };
 

@@ -1,6 +1,6 @@
 /*
  * Re-skins Tabulator to follow the active VS Code color theme. Tabulator's
- * default stylesheet is imported first (in tablePanel.js); these rules override
+ * default stylesheet is imported first (in tablePanel.js and queryPanel.js); these rules override
  * its colors, borders, and typography with VS Code theme tokens.
  */
 
@@ -118,10 +118,53 @@
   align-items: center;
 }
 
+.tabulator .tabulator-frozen.tabulator-frozen-left {
+  border-right: 1px solid var(--vscode-panel-border);
+}
+
 /* Edited (pending) cell */
 .tabulator-row .tabulator-cell.dbx-cell-edited {
   background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 28%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 60%, transparent);
+}
+
+/* Edited here and, meanwhile, by someone else */
+.tabulator-row .tabulator-cell.dbx-cell-conflict {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 28%, transparent);
+  box-shadow: inset 0 0 0 1px var(--vscode-errorForeground, #f14c4c);
+}
+
+.dbx-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Foreign keys: the value, and a button that opens the row it points at */
+.dbx-fk {
+  display: flex;
+  align-items: center;
+  justify-content: inherit;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.dbx-fk-link {
+  min-width: 0;
+  min-height: 0;
+  padding: 1px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, var(--vscode-focusBorder));
+  opacity: 0.45;
+}
+
+.dbx-fk-link .codicon {
+  font-size: 13px;
+}
+
+.dbx-fk-link:hover,
+.tabulator-row:hover .dbx-fk-link {
+  opacity: 1;
 }
 
 /* NULL marker */
@@ -136,8 +179,25 @@
   padding: 0;
 }
 
+/* Text with line breaks needs more room than a row has. */
+.tabulator-row .tabulator-cell.tabulator-editing:has(textarea) {
+  overflow: visible;
+}
+
+.tabulator-row .tabulator-cell.tabulator-editing textarea.dbx-editor {
+  position: absolute;
+  z-index: 10;
+  inset: 0 auto auto 0;
+  width: max(100%, 320px);
+  height: 140px;
+  resize: both;
+  border: 1px solid var(--vscode-focusBorder);
+  border-radius: 0;
+}
+
 .tabulator-row .tabulator-cell.tabulator-editing input,
-.tabulator-row .tabulator-cell.tabulator-editing select {
+.tabulator-row .tabulator-cell.tabulator-editing select,
+.tabulator-row .tabulator-cell.tabulator-editing textarea {
   background: var(--vscode-input-background);
   color: var(--vscode-input-foreground);
   border: none;
@@ -201,4 +261,9 @@
 
 .tabulator .tabulator-header .tabulator-col.tabulator-moving {
   background: var(--vscode-list-dropBackground, var(--vscode-list-hoverBackground));
+}
+
+/* An arrow on every column reads as if all of them were sorted. */
+.tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort='none']:not(:hover) .tabulator-col-sorter {
+  visibility: hidden;
 }

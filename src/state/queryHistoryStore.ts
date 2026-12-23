@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 
 const HISTORY_STATE_KEY = 'dbExplorer.queryHistory';
 const HISTORY_LIMIT = 200;
+/** A pasted dump is not worth remembering, and state is loaded at every start. */
+const MAX_SQL_LENGTH = 100_000;
 
 export interface QueryHistoryEntry {
   connectionId: string;
@@ -15,7 +17,7 @@ export interface QueryHistoryEntry {
 }
 
 /**
- * Rolling log of executed SQL (query panels and bound .sql editors), newest
+ * Rolling log of SQL run from the editor, newest
  * first. Kept local — history routinely contains data-revealing literals, so
  * it is deliberately not registered for Settings Sync.
  */
@@ -28,6 +30,9 @@ export class QueryHistoryStore {
   }
 
   async record(entry: QueryHistoryEntry): Promise<void> {
+    if (entry.sql.length > MAX_SQL_LENGTH) {
+      return;
+    }
     const next = pushHistoryEntry(await this.list(), entry, HISTORY_LIMIT);
     await this.context.globalState.update(HISTORY_STATE_KEY, next);
   }

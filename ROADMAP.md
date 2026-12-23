@@ -8,8 +8,10 @@ The maintainer migrated from IntelliJ/DataGrip and most misses its database inte
 
 - **Explorer** — sidebar `WebviewViewProvider` (`dbExplorer.home`), persists tree state via webview `setState`; per-connection actions in a kebab menu.
 - **Table grid** — `TablePanelManager` + `media/tablePanel.js` (Tabulator, VS Code-themed via `media/tabulator-vscode.css`); rebuildless data refreshes (`replaceData`), multi-filter chips ANDed with a raw WHERE.
-- **Clients** — `DatabaseClient` interface over `mysqlClient` / `sqliteClient`; `executeRaw()` runs multi-statement scripts and is the foundation for query panel, SQL import, and dumps.
-- **Export** — `src/export/extractors.ts` (CSV/TSV/JSON/SQL/Markdown, unit-tested) + `exportService.ts` QuickPick flows; whole-DB SQL dump.
+- **SQL documents** — `src/console/`: a `ConsoleManager` binds `.sql` editors to connections; each gets a `SqlConsole` with its own `ConsoleSession` (dedicated connection, transaction, current database) and a results panel (`media/queryPanel.js`).
+- **Clients** — `DatabaseClient` over `mysqlClient` / `sqliteClient` for the tree and grids, `DatabaseSession` for anything that needs one connection: documents, imports, exports. SQLite runs in a forked process (`sqliteHost.ts`), so slow queries never block the extension host and can be cancelled.
+- **SQL** — `src/sql/`: one lexer under statement splitting, read-only checks, completion, and editable results. No VS Code imports; unit-tested.
+- **Export** — `src/export/`: streamed formats (CSV/TSV/JSON/SQL/Markdown) and whole-database dumps with triggers, routines, and views in dependency order.
 - **Webview assets** — esbuild-bundled (`dist/*`); browser harness under `dev/` (`npm run dev`) speaks the real protocol with fixtures.
 
 ## Shipped
@@ -54,16 +56,30 @@ The maintainer migrated from IntelliJ/DataGrip and most misses its database inte
 - Behaviour preserved: async `DatabaseClient` contract, missing-file open errors (an `existsSync` guard — `DatabaseSync` would otherwise create the file), locked-DB retries (`errcode 5` added to `isLockedSqliteError`), boolean/undefined parameter coercion, BLOBs as hex (`Uint8Array` handling in `toScalar`), read-only test-connection opens.
 - **Real integration tests**: with no native addon, `test/sqliteClient.test.ts` runs the actual client against a temp database under mocha (schema listing, keys/autoincrement, paging + filters + counts, CRUD through row keys, raw scripts, view read-onlyness, DDL, BLOB rendering). The suite also passes when run under VS Code's Electron binary (`ELECTRON_RUN_AS_NODE=1`).
 
+## Shipped 2026-12-23 — Safety and sessions
+
+- **Dedicated sessions** — every SQL document has its own connection. Transactions, `USE`, variables, and temporary tables survive between runs; open transactions show in the status bar and ask before they are lost.
+- **Real editors instead of the query panel's textarea** — New Query opens an untitled SQL document; the panel only shows results. Connections follow documents through save-as, renames, and restarts.
+- **Cancel** — stops queries on the MySQL server (`KILL QUERY`) and in the SQLite process.
+- **Production confirmations** start on Cancel and ignore typing (`src/confirmProduction.ts`); a modal message would focus the action.
+- **Read-only connections** — enforced by the database, with a check in front of it that explains the refusal. Default for production.
+- **Preview before writing** — grid and result edits show their SQL first. Edits are atomic, and refused when the stored value changed since it was read.
+- **Exact values** — big integers, decimals, zero dates, microseconds, binary data, and JSON text make the round trip unchanged through grids, exports, and dumps.
+- **Foreign key navigation**, **autocomplete** (tables, columns, aliases), and **connections from Laravel `.env` files** including Sail ports.
+- **Transport** — SSH host keys are remembered and checked, certificates have to belong to the server, and cleartext passwords are opt-in.
+- `engines.vscode` raised to `^1.103.0`.
+
 ## Later
 
-- Query panel v2: autocomplete, EXPLAIN visualizer, result-grid copy actions.
-- Change values v2: type-aware inline editors (date/boolean pickers), DML preview before submit, transaction-mode toggle.
+- Results v2: EXPLAIN visualizer, more result-grid copy actions.
+- Change values v2: type-aware inline editors (date/boolean pickers).
 - Import v2: CSV/TSV/JSON → table with column-mapping UI and batched transactional inserts.
 - Export v2: "Copy as …" cell/row context actions; delimiter/NULL-token/encoding options.
 - Inspect: jump-to-page control; image/hex blob viewers.
-- Broader parity: PostgreSQL/MariaDB/MSSQL clients, richer schema tree (indexes/FKs/procedures/triggers), FK navigation in the grid, ER diagrams, schema/data compare.
+- MCP server, so agents outside VS Code can use the read-only tools.
+- Broader parity: PostgreSQL/MariaDB/MSSQL clients, richer schema tree (indexes/FKs/procedures/triggers), ER diagrams, schema/data compare.
 
 ## Verification
 
-- **Unit:** `npm test` (mocha/tsx) — SQL fragments, statement splitting, export extractors, key strategy.
+- **Automated:** `npm test` (mocha/tsx) runs against real SQLite files, an in-process SSH server, and, with `OPENVSDB_TEST_MYSQL`, a scratch MySQL database that it drops and recreates.
 - **Manual:** `npm run dev` browser harness (`dev/explorer.html`, `dev/table.html`, `dev/query.html`) for webview UI; F5 Extension Development Host against a local MySQL + SQLite file for host-side flows (dialogs, QuickPicks, secrets, cleartext auth against an LDAP/PAM server).

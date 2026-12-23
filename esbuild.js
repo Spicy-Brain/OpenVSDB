@@ -45,15 +45,17 @@ const problemMatcherPlugin = {
 
 /** @type {import('esbuild').BuildOptions} */
 const extensionOptions = {
-  entryPoints: ['src/extension.ts'],
+  // SQLite runs in a process of its own (see src/db/sqliteProcess.ts), so its
+  // entry point has to be a file next to the extension's.
+  entryPoints: { extension: 'src/extension.ts', sqliteHost: 'src/db/sqliteHost.ts' },
   bundle: true,
   format: 'cjs',
   platform: 'node',
-  target: ['node18'],
-  // 'vscode' is provided by the runtime; sqlite3/mysql2 are native and must
-  // resolve from node_modules, so keep all bare imports external.
+  target: ['node22'],
+  // 'vscode' is provided by the runtime and ssh2 has an optional native part,
+  // so everything from node_modules stays external and ships unbundled.
   packages: 'external',
-  outfile: 'dist/extension.js',
+  outdir: 'dist',
   minify: production,
   sourcemap: !production,
   logLevel: 'silent',

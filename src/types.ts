@@ -13,6 +13,19 @@ export interface BaseConnectionMeta {
   /** Folder (collection) this connection lives in; undefined = top level. */
   folderId?: string;
   environment?: ConnectionEnvironment;
+  /**
+   * Open every session read-only. Unset means "decide by environment": see
+   * {@link isConnectionReadOnly}.
+   */
+  readOnly?: boolean;
+}
+
+/** Production is read-only unless the user explicitly turned that off. */
+export function isConnectionReadOnly(connection: {
+  readOnly?: boolean;
+  environment?: ConnectionEnvironment;
+}): boolean {
+  return connection.readOnly ?? connection.environment === 'prod';
 }
 
 /** SSH port-forward settings for reaching a database behind a bastion. */
@@ -36,9 +49,12 @@ export interface FolderMeta {
 export interface MySqlSslOptions {
   enabled: boolean;
   rejectUnauthorized: boolean;
+  /** Also require the certificate to be for this server. On unless false. */
+  verifyServerName?: boolean;
   caPath?: string;
   certPath?: string;
   keyPath?: string;
+  /** The name on the certificate, when it is not the host. */
   serverName?: string;
 }
 
@@ -74,6 +90,7 @@ export interface MySqlConnectionInput {
   ssl?: MySqlSslOptions;
   allowClearTextAuth?: boolean;
   environment?: ConnectionEnvironment;
+  readOnly?: boolean;
   sshTunnel?: SshTunnelOptions;
   /** SSH password or key passphrase (stored as a secret, never in state). */
   sshPassword?: string;
@@ -86,6 +103,7 @@ export interface SqliteConnectionInput {
   name: string;
   filePath: string;
   environment?: ConnectionEnvironment;
+  readOnly?: boolean;
 }
 
 export type ConnectionInput = MySqlConnectionInput | SqliteConnectionInput;
@@ -107,6 +125,7 @@ export interface ConnectionTreeNode {
   name: string;
   folderId?: string;
   environment?: ConnectionEnvironment;
+  readOnly: boolean;
   /** 'disconnected' = no client yet; connecting is explicit (or via opening a table). */
   status: 'connected' | 'disconnected' | 'error';
   message?: string;
@@ -120,6 +139,14 @@ export interface ColumnInfo {
   isPrimaryKey: boolean;
   isUniqueKey: boolean;
   isAutoIncrement: boolean;
+  /** Computed by the database; never written. */
+  isGenerated: boolean;
+  /** Holds bytes: values are shown, and typed, as `0x…` hex. */
+  isBinary: boolean;
+  /** False when the grid cannot round-trip a value (spatial types). */
+  isEditable: boolean;
+  /** The column's DEFAULT as the database reports it, if it has one. */
+  defaultValue?: string;
 }
 
 export type WritableKeyKind = 'primary' | 'unique' | 'rowid' | 'none';
@@ -140,16 +167,44 @@ export interface TableInfo {
   readOnlyReason?: string;
 }
 
+/** What webviews see: JSON-safe values. */
 export type Scalar = string | number | boolean | null;
+
+/**
+ * What drivers return and accept. Integers beyond 2^53 are bigint or digit
+ * strings and bytes stay bytes, so nothing is rounded or turned into text on
+ * its way back to the database.
+ */
+export type RawValue = Scalar | bigint | Uint8Array;
 
 export interface RowKey {
   kind: 'primary' | 'unique' | 'rowid';
   values: Record<string, Scalar>;
+  /** Key columns whose `0x…` value stands for bytes. */
+  binary?: string[];
 }
 
 export interface RowData {
+  /** Null when the row cannot be addressed safely; such rows are read-only. */
   key: RowKey | null;
   values: Record<string, Scalar>;
+  /** Columns whose `0x…` value stands for bytes. */
+  binary?: string[];
+}
+
+/** A foreign key seen from one table: `local` is here, `foreign` is there. */
+export interface ForeignKeyLink {
+  constraint: string;
+  schema: string;
+  table: string;
+  columns: Array<{ local: string; foreign: string }>;
+}
+
+export interface TableRelations {
+  /** Tables this one points at. */
+  references: ForeignKeyLink[];
+  /** Tables pointing at this one. */
+  referencedBy: ForeignKeyLink[];
 }
 
 export interface SortSpec {
@@ -174,6 +229,8 @@ export interface FilterSpec {
   column: string;
   operator: FilterOperator;
   value?: Scalar;
+  /** `value` is `0x…` hex standing for bytes. */
+  binary?: boolean;
 }
 
 export interface TableQuery {
@@ -185,27 +242,36 @@ export interface TableQuery {
   /** Structured filters, combined with AND (and with `where` when both are set). */
   filters?: FilterSpec[];
   where?: string;
-  includeCount?: boolean;
 }
 
 export interface TableQueryResult {
   info: TableInfo;
   rows: RowData[];
-  totalCount?: number;
   page: number;
   pageSize: number;
 }
 
+/** Where a result column's values come from, as reported by the database. */
+export interface ColumnOrigin {
+  schema: string;
+  table: string;
+  column: string;
+}
+
 /**
- * Result of one statement executed through the raw SQL path. Row-producing
- * statements (SELECT, etc.) populate `columns`/`rows`; data/DDL statements
- * report `affectedRows` and (when available) `lastInsertId`.
+ * Result of one statement run in a session. Row-producing statements populate
+ * `columns`/`rows`; others report `affectedRows` and, when available,
+ * `lastInsertId`. One statement can yield several results (stored procedures).
  */
 export interface RawQueryResult {
   statementIndex: number;
   columns: string[];
-  rows: Scalar[][];
+  /** Per column; null for expressions. Absent when the driver cannot tell. */
+  origins?: Array<ColumnOrigin | null>;
+  rows: RawValue[][];
   rowCount: number;
+  /** More rows existed than the limit; the rest were not fetched. */
+  truncated?: boolean;
   affectedRows?: number;
   lastInsertId?: Scalar;
   durationMs: number;
@@ -214,12 +280,21 @@ export interface RawQueryResult {
 export interface RowUpdate {
   key: RowKey;
   changes: Record<string, Scalar>;
+  /**
+   * The changed columns as they were shown when the edit was made. The update
+   * is refused if the database no longer holds these values.
+   */
+  original: Record<string, Scalar>;
+  /** Columns whose previous value was bytes, so `0x…` input means bytes too. */
+  binary?: string[];
 }
 
 export interface InsertRowRequest {
   schema: string;
   table: string;
   values: Record<string, Scalar>;
+  /** Columns whose `0x…` value stands for bytes. */
+  binary?: string[];
 }
 
 export interface UpdateRowsRequest {

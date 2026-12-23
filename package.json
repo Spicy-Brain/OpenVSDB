@@ -10,10 +10,13 @@
     "url": "https://github.com/Snitzle/OpenVSDB.git"
   },
   "engines": {
-    "vscode": "^1.102.0"
+    "vscode": "^1.103.0"
   },
   "categories": [
     "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:sql"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -47,14 +50,48 @@
         "icon": "$(add)"
       },
       {
+        "command": "dbExplorer.addLaravelConnection",
+        "title": "OpenVSDB: Add Connection from Laravel .env"
+      },
+      {
         "command": "dbExplorer.refresh",
         "title": "OpenVSDB: Refresh",
         "icon": "$(refresh)"
       },
       {
+        "command": "dbExplorer.newQuery",
+        "title": "OpenVSDB: New Query",
+        "icon": "$(new-file)"
+      },
+      {
         "command": "dbExplorer.runSqlDocument",
-        "title": "OpenVSDB: Run SQL File on Connection",
+        "title": "OpenVSDB: Run SQL File or Selection",
+        "icon": "$(run-all)"
+      },
+      {
+        "command": "dbExplorer.runSqlStatement",
+        "title": "OpenVSDB: Run SQL Statement at Cursor",
         "icon": "$(play)"
+      },
+      {
+        "command": "dbExplorer.explainSqlStatement",
+        "title": "OpenVSDB: Explain SQL Statement at Cursor",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "dbExplorer.cancelQuery",
+        "title": "OpenVSDB: Cancel Running Query",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "dbExplorer.commitTransaction",
+        "title": "OpenVSDB: Commit Transaction",
+        "icon": "$(check)"
+      },
+      {
+        "command": "dbExplorer.rollbackTransaction",
+        "title": "OpenVSDB: Roll Back Transaction",
+        "icon": "$(discard)"
       },
       {
         "command": "dbExplorer.bindSqlDocument",
@@ -62,8 +99,31 @@
         "icon": "$(database)"
       },
       {
+        "command": "dbExplorer.queryHistory",
+        "title": "OpenVSDB: Show Query History",
+        "icon": "$(history)"
+      },
+      {
         "command": "dbExplorer.clearQueryHistory",
         "title": "OpenVSDB: Clear Query History"
+      },
+      {
+        "command": "dbExplorer.forgetSshHostKey",
+        "title": "OpenVSDB: Forget SSH Host Key"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dbExplorer.runSqlStatement",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorTextFocus && editorLangId == sql && openvsdb.sqlBound"
+      },
+      {
+        "command": "dbExplorer.runSqlDocument",
+        "key": "ctrl+shift+enter",
+        "mac": "cmd+shift+enter",
+        "when": "editorTextFocus && editorLangId == sql && openvsdb.sqlBound"
       }
     ],
     "menus": {
@@ -77,15 +137,68 @@
           "command": "dbExplorer.refresh",
           "when": "view == dbExplorer.home",
           "group": "navigation@2"
+        },
+        {
+          "command": "dbExplorer.newQuery",
+          "when": "view == dbExplorer.home",
+          "group": "1_query@1"
+        },
+        {
+          "command": "dbExplorer.queryHistory",
+          "when": "view == dbExplorer.home",
+          "group": "1_query@2"
+        },
+        {
+          "command": "dbExplorer.addLaravelConnection",
+          "when": "view == dbExplorer.home",
+          "group": "2_connections@1"
         }
       ],
       "editor/title": [
         {
-          "command": "dbExplorer.runSqlDocument",
-          "when": "resourceLangId == sql",
+          "command": "dbExplorer.commitTransaction",
+          "when": "resourceLangId == sql && openvsdb.transactionOpen",
           "group": "navigation@1"
+        },
+        {
+          "command": "dbExplorer.rollbackTransaction",
+          "when": "resourceLangId == sql && openvsdb.transactionOpen",
+          "group": "navigation@2"
+        },
+        {
+          "command": "dbExplorer.runSqlDocument",
+          "when": "resourceLangId == sql && !openvsdb.running",
+          "group": "navigation@3"
+        },
+        {
+          "command": "dbExplorer.cancelQuery",
+          "when": "resourceLangId == sql && openvsdb.running",
+          "group": "navigation@3"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "dbExplorer.runSqlStatement",
+          "when": "editorLangId == sql",
+          "group": "1_openvsdb@1"
+        },
+        {
+          "command": "dbExplorer.explainSqlStatement",
+          "when": "editorLangId == sql",
+          "group": "1_openvsdb@2"
         }
       ]
+    },
+    "configuration": {
+      "title": "OpenVSDB",
+      "properties": {
+        "openvsdb.query.rowLimit": {
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "markdownDescription": "How many rows a query run from a SQL document fetches per result. The results panel can change it for one document, and exports can still fetch everything."
+        }
+      }
     },
     "languageModelTools": [
       {
@@ -171,9 +284,8 @@
     "test:watch": "mocha --require tsx/cjs --watch --watch-files src,test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "mysql2": "^3.14.0",
-    "ssh2": "^1.17.0",
-    "uuid": "^9.0.1"
+    "mysql2": "^3.27.0",
+    "ssh2": "^1.17.0"
   },
   "devDependencies": {
     "@atlaskit/pragmatic-drag-and-drop": "^2.0.1",
@@ -181,7 +293,6 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.14.1",
     "@types/ssh2": "^1.15.5",
-    "@types/uuid": "^10.0.0",
     "@types/vscode": "^1.99.1",
     "@vscode/codicons": "^0.0.45",
     "esbuild": "^0.21.5",

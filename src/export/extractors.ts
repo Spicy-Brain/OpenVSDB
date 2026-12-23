@@ -1,157 +1,137 @@
-import { SqlDialect, quoteIdentifier, quoteQualifiedIdentifier } from '../sql/identifier';
-import { Scalar } from '../types';
+import { toScalar } from '../db/valueCodec';
+import { SqlDialect, quoteIdentifier } from '../sql/identifier';
+import { sqlLiteral } from '../sql/literals';
+import { RawValue } from '../types';
 
 export type ExportFormat = 'csv' | 'tsv' | 'json' | 'sql' | 'markdown';
 
-export interface ExportTableData {
-  /** Empty for datasets with no home table (query results). */
-  schema: string;
-  table: string;
+export interface ExportTable {
+  /** Used by SQL inserts. Never schema-qualified, so a dump loads anywhere. */
+  name: string;
   columns: string[];
-  rows: Scalar[][];
-  /** Terminated CREATE statement, emitted before INSERTs by the SQL format. */
-  ddl?: string;
 }
 
 export interface ExportFormatSpec {
   format: ExportFormat;
   label: string;
   extension: string;
-  /** Multi-table layout: one concatenated script, or one file per table. */
-  container: 'single-file' | 'per-table';
-  supportsClipboard: boolean;
 }
 
 export const EXPORT_FORMATS: ExportFormatSpec[] = [
-  { format: 'csv', label: 'CSV', extension: 'csv', container: 'per-table', supportsClipboard: true },
-  { format: 'tsv', label: 'TSV', extension: 'tsv', container: 'per-table', supportsClipboard: true },
-  { format: 'json', label: 'JSON', extension: 'json', container: 'per-table', supportsClipboard: true },
-  {
-    format: 'sql',
-    label: 'SQL dump (DDL + INSERTs)',
-    extension: 'sql',
-    container: 'single-file',
-    supportsClipboard: true,
-  },
-  { format: 'markdown', label: 'Markdown table', extension: 'md', container: 'per-table', supportsClipboard: true },
+  { format: 'csv', label: 'CSV', extension: 'csv' },
+  { format: 'tsv', label: 'TSV', extension: 'tsv' },
+  { format: 'json', label: 'JSON', extension: 'json' },
+  { format: 'sql', label: 'SQL (CREATE + INSERTs)', extension: 'sql' },
+  { format: 'markdown', label: 'Markdown table', extension: 'md' },
 ];
 
-export function renderExport(format: ExportFormat, data: ExportTableData, dialect: SqlDialect): string {
+/** Text pieces of one exported dataset; concatenated they are the file. */
+export interface RowFormatter {
+  header: string;
+  row(values: RawValue[], index: number): string;
+  footer: string;
+}
+
+export function rowFormatter(format: ExportFormat, table: ExportTable, dialect: SqlDialect): RowFormatter {
   switch (format) {
     case 'csv':
-      return renderDelimited(data, ',');
+      return delimited(table, ',');
     case 'tsv':
-      return renderDelimited(data, '\t');
+      return delimited(table, '\t');
     case 'json':
-      return renderJson(data);
+      return {
+        header: '[',
+        row: (values, index) => {
+          const item = Object.fromEntries(table.columns.map((column, i) => [column, toScalar(values[i])]));
+          return `${index === 0 ? '' : ','}\n  ${JSON.stringify(item, null, 2).replaceAll('\n', '\n  ')}`;
+        },
+        footer: '\n]\n',
+      };
     case 'sql': {
-      const statements = sqlInsertStatements(data, dialect);
-      return data.ddl ? [data.ddl.trim(), ...statements].join('\n') : statements.join('\n');
+      const head = insertHead(table, dialect);
+      return { header: '', row: (values) => `${head}\n  ${tuple(values, dialect)};\n`, footer: '' };
     }
-    case 'markdown':
-      return renderMarkdown(data);
-    default:
-      throw new Error(`Unsupported export format: ${format as string}`);
-  }
-}
-
-/** One INSERT statement per row; also used by the whole-database dump. */
-export function sqlInsertStatements(data: ExportTableData, dialect: SqlDialect): string[] {
-  const tableSql = data.schema
-    ? quoteQualifiedIdentifier(dialect, data.schema, data.table)
-    : quoteIdentifier(dialect, data.table);
-  const columnsSql = data.columns.map((column) => quoteIdentifier(dialect, column)).join(', ');
-
-  return data.rows.map((row) => {
-    const values = row.map((value) => sqlLiteral(value, dialect)).join(', ');
-    return `INSERT INTO ${tableSql} (${columnsSql}) VALUES (${values});`;
-  });
-}
-
-/**
- * Adapt a raw query result (columns + positional rows) into exportable table
- * data. Query results may repeat column names (joins, `count(*)` aliases);
- * duplicates are suffixed so JSON keys cannot collide.
- */
-export function rawResultToExportData(
-  result: { columns: string[]; rows: Scalar[][] },
-  tableName: string,
-): ExportTableData {
-  const seen = new Map<string, number>();
-  const columns = result.columns.map((name) => {
-    const count = (seen.get(name) ?? 0) + 1;
-    seen.set(name, count);
-    return count === 1 ? name : `${name}_${count}`;
-  });
-
-  return { schema: '', table: tableName, columns, rows: result.rows };
-}
-
-export function sqlLiteral(value: Scalar, dialect: SqlDialect): string {
-  if (value === null || value === undefined) {
-    return 'NULL';
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? String(value) : 'NULL';
-  }
-  if (typeof value === 'boolean') {
-    return value ? '1' : '0';
-  }
-
-  let text = String(value).replace(/'/g, "''");
-  if (dialect === 'mysql') {
-    // MySQL treats backslash as an escape character by default.
-    text = text.replace(/\\/g, '\\\\');
-  }
-  return `'${text}'`;
-}
-
-function renderDelimited(data: ExportTableData, delimiter: string): string {
-  const lines = [data.columns.map((column) => escapeDelimited(column, delimiter)).join(delimiter)];
-  for (const row of data.rows) {
-    lines.push(row.map((value) => escapeDelimited(value, delimiter)).join(delimiter));
-  }
-  return lines.join('\n');
-}
-
-function escapeDelimited(value: Scalar, delimiter: string): string {
-  if (value === null || value === undefined) {
-    return '';
-  }
-
-  const text = String(value);
-  if (text.includes(delimiter) || text.includes('"') || text.includes('\n') || text.includes('\r')) {
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-  return text;
-}
-
-function renderJson(data: ExportTableData): string {
-  const objects = data.rows.map((row) => {
-    const item: Record<string, Scalar> = {};
-    data.columns.forEach((column, index) => {
-      item[column] = row[index] ?? null;
-    });
-    return item;
-  });
-
-  return JSON.stringify(objects, null, 2);
-}
-
-function renderMarkdown(data: ExportTableData): string {
-  const escapeCell = (value: Scalar): string => {
-    if (value === null || value === undefined) {
-      return '';
+    case 'markdown': {
+      const cell = (value: RawValue) => String(toScalar(value) ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      const line = (values: RawValue[]) => `| ${values.map(cell).join(' | ')} |\n`;
+      return { header: line(table.columns) + line(table.columns.map(() => '---')), row: line, footer: '' };
     }
-    return String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  }
+}
+
+/** The whole export as one string, for the clipboard and small results. */
+export function renderExport(
+  format: ExportFormat,
+  table: ExportTable,
+  rows: RawValue[][],
+  dialect: SqlDialect,
+): string {
+  const formatter = rowFormatter(format, table, dialect);
+  return formatter.header + rows.map((row, index) => formatter.row(row, index)).join('') + formatter.footer;
+}
+
+const MAX_BATCH_ROWS = 200;
+const MAX_BATCH_LENGTH = 256 * 1024;
+
+/** Multi-row INSERTs, sized to load fast yet stay below packet limits. */
+export async function* batchedInserts(
+  table: ExportTable,
+  rows: AsyncIterable<RawValue[]>,
+  dialect: SqlDialect,
+  literal: (value: RawValue, column: number) => string = (value) => sqlLiteral(value, dialect),
+): AsyncGenerator<{ sql: string; rows: number }> {
+  const head = insertHead(table, dialect);
+  let batch: string[] = [];
+  let length = 0;
+  const flush = () => {
+    const chunk = { sql: `${head}\n  ${batch.join(',\n  ')};\n`, rows: batch.length };
+    batch = [];
+    length = 0;
+    return chunk;
   };
 
-  const lines = [
-    `| ${data.columns.map(escapeCell).join(' | ')} |`,
-    `| ${data.columns.map(() => '---').join(' | ')} |`,
-  ];
-  for (const row of data.rows) {
-    lines.push(`| ${row.map(escapeCell).join(' | ')} |`);
+  for await (const row of rows) {
+    const values = `(${row.map(literal).join(', ')})`;
+    if (batch.length > 0 && (batch.length >= MAX_BATCH_ROWS || length + values.length > MAX_BATCH_LENGTH)) {
+      yield flush();
+    }
+    batch.push(values);
+    length += values.length;
   }
-  return lines.join('\n');
+  if (batch.length > 0) {
+    yield flush();
+  }
+}
+
+/** Joins repeat column names; suffix them so JSON keys cannot collide. */
+export function uniqueColumnNames(names: string[]): string[] {
+  const taken = new Set(names);
+  const used = new Set<string>();
+  return names.map((name) => {
+    let unique = name;
+    for (let n = 2; used.has(unique); n += 1) {
+      const candidate = `${name}_${n}`;
+      unique = taken.has(candidate) ? unique : candidate;
+    }
+    used.add(unique);
+    return unique;
+  });
+}
+
+function insertHead(table: ExportTable, dialect: SqlDialect): string {
+  const columns = table.columns.map((column) => quoteIdentifier(dialect, column)).join(', ');
+  return `INSERT INTO ${quoteIdentifier(dialect, table.name)} (${columns}) VALUES`;
+}
+
+function tuple(values: RawValue[], dialect: SqlDialect): string {
+  return `(${values.map((value) => sqlLiteral(value, dialect)).join(', ')})`;
+}
+
+function delimited(table: ExportTable, delimiter: string): RowFormatter {
+  const cell = (value: RawValue): string => {
+    const text = String(toScalar(value) ?? '');
+    return text.includes(delimiter) || /["\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  };
+  const line = (values: RawValue[]) => `${values.map(cell).join(delimiter)}\n`;
+  return { header: line(table.columns), row: line, footer: '' };
 }

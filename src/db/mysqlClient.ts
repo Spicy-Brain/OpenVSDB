@@ -1,195 +1,182 @@
-import * as fs from 'node:fs';
 import * as mysql from 'mysql2/promise';
-import { FieldPacket, ResultSetHeader, RowDataPacket } from 'mysql2';
+import { ResultSetHeader } from 'mysql2';
+import { quoteQualifiedIdentifier } from '../sql/identifier';
+import { buildInsert } from '../sql/mutations';
+import { buildTableSelect, normalizePage } from '../sql/tableSelect';
 import {
   ColumnInfo,
   DbObject,
   DeleteRowsRequest,
+  ForeignKeyLink,
   InsertRowRequest,
   MySqlConnectionMeta,
-  RawQueryResult,
-  RowData,
-  RowKey,
-  Scalar,
+  RawValue,
   TableInfo,
   TableQuery,
   TableQueryResult,
+  TableRelations,
   UpdateRowsRequest,
 } from '../types';
-import { DatabaseClient } from './client';
-import { chooseWritableKey, UniqueIndexCandidate } from './keyStrategy';
-import { toScalar } from './valueCodec';
-import { quoteIdentifier, quoteQualifiedIdentifier } from '../sql/identifier';
-import { buildFilterClause, buildOrderByClause } from '../sql/queryFragments';
+import { DatabaseClient, DatabaseSession, SessionOptions } from './client';
+import { UniqueIndexCandidate, chooseWritableKey } from './keyStrategy';
+import { MySqlTarget, buildMySqlConnectionOptions } from './mysqlOptions';
+import { MySqlSession, floatColumns, makeReadOnly, mysqlExecutor, toDriverValue, toRawRow } from './mysqlSession';
+import { toRowData } from './rows';
+import { StatementExecutor, assertWritable, writeDeletes, writeUpdates } from './rowWriter';
+import { baseType } from './valueCodec';
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys']);
+const COUNT_TIMEOUT_MS = 5000;
+const CLOSE_TIMEOUT_MS = 2000;
 
-/** Connection fields shared by saved metas and yet-unsaved form input. */
-export interface MySqlTarget {
-  host: string;
-  port: number;
-  user: string;
-  database: string;
-  ssl?: MySqlConnectionMeta['ssl'];
-  allowClearTextAuth?: boolean;
+const BINARY_TYPES = new Set(['binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob', 'bit']);
+/** Types whose displayed value cannot be typed back in. */
+const DISPLAY_ONLY_TYPES = new Set([
+  'geometry', 'point', 'linestring', 'polygon', 'multipoint', 'multilinestring', 'multipolygon',
+  'geomcollection', 'geometrycollection', 'vector',
+]);
+
+/** What the client's connections run over, e.g. an SSH tunnel. */
+export interface Transport {
+  isAlive(): boolean;
+  dispose(): Promise<void>;
 }
 
 /**
- * Base mysql2 options for a target — shared between the long-lived pool and
- * the one-shot test-connection path so both authenticate identically.
+ * MySQL access. Grids and metadata share a small pool that only ever runs SQL
+ * built here; user-written SQL goes through {@link openSession}.
  */
-export function buildMySqlConnectionOptions(
-  target: MySqlTarget,
-  password: string | undefined,
-): mysql.ConnectionOptions {
-  const options: mysql.ConnectionOptions = {
-    host: target.host,
-    port: target.port,
-    user: target.user,
-    password,
-    database: target.database,
-    decimalNumbers: false,
-    multipleStatements: true,
-    ssl: buildMySqlSslConfig(target),
-  };
-
-  if (target.allowClearTextAuth) {
-    // mysql_clear_password sends the password as a null-terminated string; it
-    // is required by LDAP/PAM-backed servers and must be opted into.
-    options.authPlugins = {
-      mysql_clear_password: () => () => Buffer.from(`${password ?? ''}\0`, 'utf8'),
-    };
-  }
-
-  return options;
-}
-
-function buildMySqlSslConfig(target: MySqlTarget): mysql.ConnectionOptions['ssl'] {
-  if (!target.ssl?.enabled) {
-    return undefined;
-  }
-
-  const sslOptions: Record<string, unknown> = {
-    rejectUnauthorized: target.ssl.rejectUnauthorized,
-  };
-
-  if (target.ssl.caPath) {
-    sslOptions.ca = fs.readFileSync(target.ssl.caPath, 'utf8');
-  }
-
-  if (target.ssl.certPath) {
-    sslOptions.cert = fs.readFileSync(target.ssl.certPath, 'utf8');
-  }
-
-  if (target.ssl.keyPath) {
-    sslOptions.key = fs.readFileSync(target.ssl.keyPath, 'utf8');
-  }
-
-  if (target.ssl.serverName) {
-    sslOptions.servername = target.ssl.serverName;
-  }
-
-  return sslOptions as mysql.ConnectionOptions['ssl'];
-}
-
 export class MySqlClient implements DatabaseClient {
-  public readonly dialect = 'mysql' as const;
+  readonly dialect = 'mysql' as const;
+  readonly readOnly: boolean;
+  private readonly options: mysql.ConnectionOptions;
   private readonly pool: mysql.Pool;
+  private readonly prepared = new WeakSet<object>();
+  private readonly busy = new Set<mysql.PoolConnection>();
+  private readonly sessions = new Set<MySqlSession>();
 
   constructor(
-    private readonly connection: MySqlConnectionMeta,
+    connection: MySqlTarget,
     password: string | undefined,
-    /** Extra teardown run after the pool closes (e.g. the SSH tunnel). */
-    private readonly extraDisposal?: () => Promise<void>,
+    readOnly: boolean,
+    private readonly transport?: Transport,
   ) {
+    this.readOnly = readOnly;
+    this.options = buildMySqlConnectionOptions(connection, password);
     this.pool = mysql.createPool({
-      ...buildMySqlConnectionOptions(connection, password),
+      ...this.options,
       waitForConnections: true,
       connectionLimit: 5,
       queueLimit: 0,
     });
   }
 
+  isAlive(): boolean {
+    return this.transport?.isAlive() ?? true;
+  }
+
   async dispose(): Promise<void> {
-    await this.pool.end();
-    await this.extraDisposal?.();
+    await Promise.all([...this.sessions].map((session) => session.dispose()));
+    // Closing waits for running queries, which must not hold up a disconnect.
+    const closed = this.pool.end().catch(() => undefined);
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, CLOSE_TIMEOUT_MS).unref())]);
+    for (const connection of this.busy) {
+      connection.destroy();
+    }
+    await this.transport?.dispose();
+  }
+
+  async openSession(options: SessionOptions = {}): Promise<DatabaseSession> {
+    const readOnly = this.readOnly || Boolean(options.readOnly);
+    const session = await MySqlSession.open(this.options, readOnly, (closed) => {
+      this.sessions.delete(closed);
+      options.onClosed?.();
+    });
+    this.sessions.add(session);
+    return session;
+  }
+
+  openTransactionCount(): number {
+    return [...this.sessions].filter((session) => session.transactionOpen).length;
   }
 
   async listSchemas(): Promise<string[]> {
-    const [rows] = await this.pool.query<RowDataPacket[]>(
-      'SELECT SCHEMA_NAME FROM information_schema.schemata ORDER BY SCHEMA_NAME ASC',
-    );
-
-    return rows
-      .map((row) => String(row.SCHEMA_NAME))
-      .filter((schema) => !SYSTEM_SCHEMAS.has(schema));
+    const rows = await this.select('SELECT SCHEMA_NAME FROM information_schema.schemata ORDER BY SCHEMA_NAME');
+    return rows.map((row) => String(row[0])).filter((schema) => !SYSTEM_SCHEMAS.has(schema));
   }
 
   async listObjects(schema: string): Promise<DbObject[]> {
-    const [rows] = await this.pool.execute<RowDataPacket[]>(
-      `
-        SELECT TABLE_NAME, TABLE_TYPE
-        FROM information_schema.tables
-        WHERE TABLE_SCHEMA = ?
-        ORDER BY TABLE_TYPE ASC, TABLE_NAME ASC
-      `,
+    const rows = await this.select(
+      `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.tables
+       WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME`,
       [schema],
     );
-
-    return rows.map((row) => ({
+    return rows.map(([name, type]) => ({
       schema,
-      name: String(row.TABLE_NAME),
-      type: String(row.TABLE_TYPE).toUpperCase() === 'VIEW' ? 'view' : 'table',
+      name: String(name),
+      type: String(type).toUpperCase().endsWith('VIEW') ? 'view' : 'table',
+    }));
+  }
+
+  async listColumns(schema: string): Promise<Array<{ table: string; column: string; dataType: string }>> {
+    const rows = await this.select(
+      `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns
+       WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+      [schema],
+    );
+    return rows.map(([table, column, dataType]) => ({
+      table: String(table),
+      column: String(column),
+      dataType: String(dataType),
     }));
   }
 
   async getTableInfo(schema: string, name: string, objectType: 'table' | 'view'): Promise<TableInfo> {
-    const [columnRows] = await this.pool.execute<RowDataPacket[]>(
-      `
-        SELECT
-          COLUMN_NAME,
-          DATA_TYPE,
-          COLUMN_TYPE,
-          IS_NULLABLE,
-          COLUMN_KEY,
-          EXTRA
-        FROM information_schema.columns
-        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-        ORDER BY ORDINAL_POSITION ASC
-      `,
-      [schema, name],
-    );
+    const [columnRows, indexes] = await Promise.all([
+      this.select(
+        `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, EXTRA, COLUMN_DEFAULT
+         FROM information_schema.columns
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`,
+        [schema, name],
+      ),
+      this.loadUniqueIndexes(schema, name),
+    ]);
+    if (columnRows.length === 0) {
+      throw new Error(`${objectType === 'view' ? 'View' : 'Table'} not found: ${schema}.${name}`);
+    }
 
-    const uniqueCandidates = await this.loadUniqueIndexCandidates(schema, name);
-    const primaryKeyColumns = columnRows
-      .filter((row) => String(row.COLUMN_KEY) === 'PRI')
-      .map((row) => String(row.COLUMN_NAME));
+    const primary = indexes.get('PRIMARY')?.columns.filter((column) => column !== null) ?? [];
+    const unique = [...indexes].filter(([index]) => index !== 'PRIMARY').map(([, candidate]) => candidate);
+    const uniqueColumns = new Set([...indexes.values()].flatMap((candidate) => candidate.columns));
+
+    const columns = columnRows.map(([column, type, nullable, extra, defaultValue]): ColumnInfo => {
+      const dataType = String(type);
+      const base = baseType(dataType);
+      return {
+        name: String(column),
+        dataType,
+        nullable: nullable === 'YES',
+        isPrimaryKey: primary.includes(String(column)),
+        isUniqueKey: uniqueColumns.has(String(column)),
+        isAutoIncrement: /auto_increment/i.test(String(extra)),
+        // "DEFAULT_GENERATED" is only an expression default, not a computed column.
+        isGenerated: /\b(VIRTUAL|STORED|PERSISTENT)\b/i.test(String(extra)),
+        isBinary: BINARY_TYPES.has(base),
+        isEditable: !DISPLAY_ONLY_TYPES.has(base),
+        ...(defaultValue === null ? {} : { defaultValue: String(defaultValue) }),
+      };
+    });
 
     const writableKey =
       objectType === 'view'
-        ? {
-            kind: 'none' as const,
-            columns: [],
-            reason: 'Views are read-only in this extension.',
-          }
-        : chooseWritableKey({
-            primaryKeyColumns,
-            uniqueIndexCandidates: uniqueCandidates,
-            allowRowId: false,
-          });
+        ? { kind: 'none' as const, columns: [], reason: 'Views are read-only in this extension.' }
+        : chooseWritableKey({ primaryKeyColumns: primary, uniqueIndexCandidates: unique });
 
-    const allUniqueColumns = new Set(uniqueCandidates.flatMap((candidate) => candidate.columns));
-
-    const columns: ColumnInfo[] = columnRows.map((row) => ({
-      name: String(row.COLUMN_NAME),
-      dataType: String(row.COLUMN_TYPE ?? row.DATA_TYPE),
-      nullable: String(row.IS_NULLABLE) === 'YES',
-      isPrimaryKey: String(row.COLUMN_KEY) === 'PRI',
-      isUniqueKey: allUniqueColumns.has(String(row.COLUMN_NAME)),
-      isAutoIncrement: String(row.EXTRA).toLowerCase().includes('auto_increment'),
-    }));
-
-    const readOnly = writableKey.kind === 'none' || objectType === 'view';
+    const readOnlyReason = this.readOnly
+      ? 'This connection is read-only.'
+      : writableKey.kind === 'none'
+        ? (writableKey.reason ?? 'Read-only object.')
+        : undefined;
 
     return {
       schema,
@@ -197,311 +184,189 @@ export class MySqlClient implements DatabaseClient {
       objectType,
       columns,
       writableKey,
-      readOnly,
-      readOnlyReason: readOnly ? writableKey.reason ?? 'Read-only object.' : undefined,
+      readOnly: readOnlyReason !== undefined,
+      readOnlyReason,
     };
+  }
+
+  async getRelations(schema: string, name: string): Promise<TableRelations> {
+    const rows = await this.select(
+      `SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+              REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+       FROM information_schema.key_column_usage
+       WHERE REFERENCED_TABLE_NAME IS NOT NULL
+         AND ((TABLE_SCHEMA = ? AND TABLE_NAME = ?)
+           OR (REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?))
+       ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`,
+      [schema, name, schema, name],
+    );
+
+    const references = new Map<string, ForeignKeyLink>();
+    const referencedBy = new Map<string, ForeignKeyLink>();
+    const add = (links: Map<string, ForeignKeyLink>, link: Omit<ForeignKeyLink, 'columns'>, local: string, foreign: string) => {
+      const id = JSON.stringify([link.schema, link.table, link.constraint]);
+      const entry = links.get(id) ?? { ...link, columns: [] };
+      entry.columns.push({ local, foreign });
+      links.set(id, entry);
+    };
+
+    for (const row of rows) {
+      const [constraint, fromSchema, fromTable, fromColumn, toSchema, toTable, toColumn] = row.map(String);
+      // A self-referencing key belongs in both lists.
+      if (same(fromSchema, schema) && same(fromTable, name)) {
+        add(references, { constraint, schema: toSchema, table: toTable }, fromColumn, toColumn);
+      }
+      if (same(toSchema, schema) && same(toTable, name)) {
+        add(referencedBy, { constraint, schema: fromSchema, table: fromTable }, toColumn, fromColumn);
+      }
+    }
+    return { references: [...references.values()], referencedBy: [...referencedBy.values()] };
   }
 
   async queryTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<TableQueryResult> {
     const info = await this.getTableInfo(query.schema, query.table, objectType);
-    const allowedColumns = new Set(info.columns.map((column) => column.name));
-    const where = buildFilterClause('mysql', query, allowedColumns);
-    const order = buildOrderByClause('mysql', query.sort, allowedColumns);
-    const page = Number.isFinite(query.page) ? Math.max(0, Math.trunc(query.page)) : 0;
-    const pageSize = Number.isFinite(query.pageSize) ? Math.max(1, Math.trunc(query.pageSize)) : 50;
-    const offset = page * pageSize;
+    const page = normalizePage(query);
+    const { sql, params } = buildTableSelect('mysql', info, query, { page });
+    const rows = await this.select(sql, params);
+    return { info, rows: rows.map((row) => toRowData(info, row)), ...page };
+  }
 
-    const selectColumns = info.columns.map((column) => quoteIdentifier('mysql', column.name)).join(', ');
-    const tableSql = quoteQualifiedIdentifier('mysql', query.schema, query.table);
-
-    const sql = [
-      `SELECT ${selectColumns} FROM ${tableSql}`,
-      where.sql,
-      order,
-      `LIMIT ${pageSize} OFFSET ${offset}`,
-    ]
-      .filter((part) => part.length > 0)
-      .join(' ');
-
-    const params = [...where.params];
-    const [rows] = await this.pool.execute<RowDataPacket[]>(sql, params);
-
-    const dataRows: RowData[] = rows.map((row) => this.rowPacketToRowData(row, info));
-
-    let totalCount: number | undefined;
-    if (query.includeCount) {
-      const countSql = [`SELECT COUNT(*) AS totalCount FROM ${tableSql}`, where.sql]
-        .filter((part) => part.length > 0)
-        .join(' ');
-      const [countRows] = await this.pool.execute<RowDataPacket[]>(countSql, where.params);
-      totalCount = Number(countRows[0]?.totalCount ?? 0);
+  async countTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<number | undefined> {
+    const info = await this.getTableInfo(query.schema, query.table, objectType);
+    const { sql, params } = buildTableSelect('mysql', info, { filters: query.filters, where: query.where }, {
+      expressions: [`/*+ MAX_EXECUTION_TIME(${COUNT_TIMEOUT_MS}) */ COUNT(*)`],
+    });
+    try {
+      const rows = await this.select(sql, params);
+      return Number(rows[0][0]);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ER_QUERY_TIMEOUT') {
+        return undefined;
+      }
+      throw error;
     }
-
-    return {
-      info,
-      rows: dataRows,
-      totalCount,
-      page,
-      pageSize,
-    };
   }
 
   async insertRow(request: InsertRowRequest): Promise<void> {
     const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
-    }
-
-    const writableColumns = info.columns.filter((column) => !column.isAutoIncrement);
-    const writableSet = new Set(writableColumns.map((column) => column.name));
-    const entries = Object.entries(request.values).filter(([column]) => writableSet.has(column));
-
-    const tableSql = quoteQualifiedIdentifier('mysql', request.schema, request.table);
-
-    if (entries.length === 0) {
-      await this.pool.execute(`INSERT INTO ${tableSql} () VALUES ()`);
-      return;
-    }
-
-    const columnSql = entries.map(([column]) => quoteIdentifier('mysql', column)).join(', ');
-    const placeholders = entries.map(() => '?').join(', ');
-    const params = entries.map(([, value]) => value);
-
-    await this.pool.execute(`INSERT INTO ${tableSql} (${columnSql}) VALUES (${placeholders})`, params);
+    assertWritable(info);
+    await this.transaction((executor) => executor.execute(buildInsert('mysql', info, request)));
   }
 
   async updateRows(request: UpdateRowsRequest): Promise<void> {
-    if (request.updates.length === 0) {
-      return;
-    }
-
     const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
-    }
-
-    const editableColumns = new Set(
-      info.columns.filter((column) => !column.isAutoIncrement).map((column) => column.name),
-    );
-
-    const tableSql = quoteQualifiedIdentifier('mysql', request.schema, request.table);
-    const connection = await this.pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-
-      for (const update of request.updates) {
-        const entries = Object.entries(update.changes).filter(([column]) => editableColumns.has(column));
-        if (entries.length === 0) {
-          continue;
-        }
-
-        const setSql = entries.map(([column]) => `${quoteIdentifier('mysql', column)} = ?`).join(', ');
-        const { whereSql, whereParams } = this.buildWhereFromRowKey(update.key);
-
-        const params = [...entries.map(([, value]) => value), ...whereParams];
-        const sql = `UPDATE ${tableSql} SET ${setSql} WHERE ${whereSql}`;
-
-        await connection.execute(sql, params);
-      }
-
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    assertWritable(info);
+    await this.transaction((executor) => writeUpdates(executor, info, request.updates));
   }
 
   async deleteRows(request: DeleteRowsRequest): Promise<void> {
-    if (request.keys.length === 0) {
-      return;
-    }
-
     const info = await this.getTableInfo(request.schema, request.table, 'table');
-    if (info.readOnly) {
-      throw new Error(info.readOnlyReason ?? 'Table is read-only.');
+    assertWritable(info);
+    await this.transaction((executor) => writeDeletes(executor, info, request.keys));
+  }
+
+  async getDdl(schema: string, objectName: string, objectType: 'table' | 'view'): Promise<string> {
+    const keyword = objectType === 'view' ? 'VIEW' : 'TABLE';
+    const rows = await this.withConnection(async (connection) => {
+      const [result] = await connection.query<mysql.RowDataPacket[]>(
+        `SHOW CREATE ${keyword} ${quoteQualifiedIdentifier('mysql', schema, objectName)}`,
+      );
+      return result;
+    });
+    const ddl = rows[0]?.[objectType === 'view' ? 'Create View' : 'Create Table'] as unknown;
+    if (typeof ddl !== 'string') {
+      throw new Error('DDL could not be loaded.');
     }
+    return ddl;
+  }
 
-    const tableSql = quoteQualifiedIdentifier('mysql', request.schema, request.table);
-    const connection = await this.pool.getConnection();
+  private async loadUniqueIndexes(schema: string, table: string): Promise<Map<string, UniqueIndexCandidate>> {
+    // LEFT JOIN keeps expression parts, whose COLUMN_NAME is null: an index on
+    // (tenant_id, lower(email)) must not look like a unique tenant_id.
+    const rows = await this.select(
+      `SELECT s.INDEX_NAME, s.COLUMN_NAME, c.IS_NULLABLE
+       FROM information_schema.statistics s
+       LEFT JOIN information_schema.columns c
+         ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME AND c.COLUMN_NAME = s.COLUMN_NAME
+       WHERE s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? AND s.NON_UNIQUE = 0
+       ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX`,
+      [schema, table],
+    );
 
-    try {
+    const indexes = new Map<string, UniqueIndexCandidate>();
+    for (const [index, column, nullable] of rows) {
+      const candidate = indexes.get(String(index)) ?? { columns: [], nullable: false };
+      candidate.columns.push(column === null ? null : String(column));
+      candidate.nullable ||= nullable !== 'NO';
+      indexes.set(String(index), candidate);
+    }
+    return indexes;
+  }
+
+  private select(sql: string, params: RawValue[] = []): Promise<RawValue[][]> {
+    return this.withConnection(async (connection) => {
+      const [rows, fields] = await connection.execute<mysql.RowDataPacket[][] | ResultSetHeader>({
+        sql,
+        values: params.map(toDriverValue),
+        rowsAsArray: true,
+      });
+      const floats = floatColumns(fields);
+      return (rows as unknown as unknown[][]).map((row) => toRawRow(row, floats));
+    });
+  }
+
+  private transaction(work: (executor: StatementExecutor) => Promise<unknown>): Promise<void> {
+    return this.withConnection(async (connection) => {
       await connection.beginTransaction();
-
-      for (const key of request.keys) {
-        const { whereSql, whereParams } = this.buildWhereFromRowKey(key);
-        await connection.execute(`DELETE FROM ${tableSql} WHERE ${whereSql}`, whereParams);
+      try {
+        await work(mysqlExecutor(connection));
+        await connection.commit();
+      } catch (error) {
+        try {
+          await connection.rollback();
+        } catch {
+          // Unknown state: never hand this connection to anyone else.
+          connection.destroy();
+        }
+        throw error;
       }
+    });
+  }
 
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
+  private async withConnection<T>(work: (connection: mysql.PoolConnection) => Promise<T>): Promise<T> {
+    const connection = await this.pool.getConnection();
+    this.busy.add(connection);
+    try {
+      await this.prepare(connection);
+      return await work(connection);
     } finally {
+      this.busy.delete(connection);
       connection.release();
     }
   }
 
-  async getDdl(schema: string, objectName: string, objectType: 'table' | 'view'): Promise<string> {
-    const qualified = quoteQualifiedIdentifier('mysql', schema, objectName);
-    const sql = objectType === 'view' ? `SHOW CREATE VIEW ${qualified}` : `SHOW CREATE TABLE ${qualified}`;
-    const [rows] = await this.pool.query<RowDataPacket[]>(sql);
-    const firstRow = rows[0] as Record<string, unknown> | undefined;
-
-    if (!firstRow) {
-      throw new Error('DDL could not be loaded.');
+  /** First use of a pooled connection. Read-only mode is set here or not at all. */
+  private async prepare(connection: mysql.PoolConnection): Promise<void> {
+    const core = connection.connection;
+    if (this.prepared.has(core)) {
+      return;
     }
-
-    const ddlField = objectType === 'view' ? 'Create View' : 'Create Table';
-    const ddl = firstRow[ddlField] ?? firstRow[Object.keys(firstRow).find((key) => key.includes('Create')) ?? ''];
-
-    if (typeof ddl !== 'string') {
-      throw new Error('DDL could not be parsed from server response.');
-    }
-
-    return ddl;
-  }
-
-  async executeRaw(sql: string): Promise<RawQueryResult[]> {
-    const started = Date.now();
-    const [result, fields] = await this.pool.query(sql);
-    const durationMs = Date.now() - started;
-    return normalizeMysqlResult(result, fields, durationMs);
-  }
-
-  private async loadUniqueIndexCandidates(
-    schema: string,
-    table: string,
-  ): Promise<UniqueIndexCandidate[]> {
-    const [rows] = await this.pool.execute<RowDataPacket[]>(
-      `
-        SELECT
-          s.INDEX_NAME,
-          s.SEQ_IN_INDEX,
-          s.COLUMN_NAME,
-          c.IS_NULLABLE
-        FROM information_schema.statistics s
-        INNER JOIN information_schema.columns c
-          ON c.TABLE_SCHEMA = s.TABLE_SCHEMA
-         AND c.TABLE_NAME = s.TABLE_NAME
-         AND c.COLUMN_NAME = s.COLUMN_NAME
-        WHERE s.TABLE_SCHEMA = ?
-          AND s.TABLE_NAME = ?
-          AND s.NON_UNIQUE = 0
-        ORDER BY s.INDEX_NAME ASC, s.SEQ_IN_INDEX ASC
-      `,
-      [schema, table],
-    );
-
-    const grouped = new Map<string, UniqueIndexCandidate>();
-
-    for (const row of rows) {
-      const indexName = String(row.INDEX_NAME);
-      if (!grouped.has(indexName)) {
-        grouped.set(indexName, { columns: [], nullable: false });
-      }
-
-      const candidate = grouped.get(indexName)!;
-      candidate.columns.push(String(row.COLUMN_NAME));
-      if (String(row.IS_NULLABLE) === 'YES') {
-        candidate.nullable = true;
+    if (this.readOnly) {
+      try {
+        await makeReadOnly(connection);
+      } catch (error) {
+        connection.destroy();
+        throw error;
       }
     }
-
-    return [...grouped.values()];
+    // A row locked by someone's open transaction should fail, not hang the grid
+    // for the default 50 seconds. Not every MySQL-compatible server has this.
+    await connection.query('SET SESSION innodb_lock_wait_timeout = 10').catch(() => undefined);
+    this.prepared.add(core);
   }
-
-  private rowPacketToRowData(row: RowDataPacket, tableInfo: TableInfo): RowData {
-    const values: Record<string, ReturnType<typeof toScalar>> = {};
-
-    for (const column of tableInfo.columns) {
-      values[column.name] = toScalar(row[column.name]);
-    }
-
-    let key: RowKey | null = null;
-    if (tableInfo.writableKey.kind === 'primary' || tableInfo.writableKey.kind === 'unique') {
-      const keyValues: Record<string, ReturnType<typeof toScalar>> = {};
-      for (const column of tableInfo.writableKey.columns) {
-        keyValues[column] = toScalar(row[column]);
-      }
-      key = { kind: tableInfo.writableKey.kind, values: keyValues };
-    }
-
-    return { values, key };
-  }
-
-  private buildWhereFromRowKey(key: RowKey): { whereSql: string; whereParams: Scalar[] } {
-    const entries = Object.entries(key.values);
-    if (entries.length === 0) {
-      throw new Error('Cannot modify row without a row key.');
-    }
-
-    const whereSql = entries.map(([column]) => `${quoteIdentifier('mysql', column)} = ?`).join(' AND ');
-    return {
-      whereSql,
-      whereParams: entries.map(([, value]) => value),
-    };
-  }
-
 }
 
-function isResultSetHeader(value: unknown): value is ResultSetHeader {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && 'affectedRows' in (value as object);
-}
-
-function mysqlRowsToRaw(
-  rows: RowDataPacket[],
-  fields: FieldPacket[] | undefined,
-  index: number,
-  durationMs: number,
-): RawQueryResult {
-  const fieldColumns = (fields ?? []).map((field) => field.name);
-  const columns = fieldColumns.length > 0 ? fieldColumns : rows[0] ? Object.keys(rows[0]) : [];
-  const dataRows = rows.map((row) => columns.map((column) => toScalar((row as Record<string, unknown>)[column])));
-
-  return {
-    statementIndex: index,
-    columns,
-    rows: dataRows,
-    rowCount: dataRows.length,
-    durationMs,
-  };
-}
-
-function mysqlHeaderToRaw(header: ResultSetHeader, index: number, durationMs: number): RawQueryResult {
-  return {
-    statementIndex: index,
-    columns: [],
-    rows: [],
-    rowCount: 0,
-    affectedRows: header.affectedRows,
-    lastInsertId: header.insertId ?? undefined,
-    durationMs,
-  };
-}
-
-function normalizeMysqlResult(result: unknown, fields: unknown, durationMs: number): RawQueryResult[] {
-  // Multiple statements: result is an array whose entries are each a row set or a header.
-  if (Array.isArray(result) && result.length > 0 && (Array.isArray(result[0]) || isResultSetHeader(result[0]))) {
-    const fieldGroups = Array.isArray(fields) ? (fields as (FieldPacket[] | undefined)[]) : [];
-    return (result as unknown[]).map((part, index) =>
-      Array.isArray(part)
-        ? mysqlRowsToRaw(part as RowDataPacket[], fieldGroups[index], index, durationMs)
-        : mysqlHeaderToRaw(part as ResultSetHeader, index, durationMs),
-    );
-  }
-
-  // Single data/DDL statement.
-  if (isResultSetHeader(result)) {
-    return [mysqlHeaderToRaw(result, 0, durationMs)];
-  }
-
-  // Single row-producing statement (possibly zero rows, but fields are still present).
-  if (Array.isArray(result)) {
-    return [mysqlRowsToRaw(result as RowDataPacket[], fields as FieldPacket[] | undefined, 0, durationMs)];
-  }
-
-  return [];
+/** Table names compare case-insensitively on macOS and Windows servers. */
+function same(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
 }

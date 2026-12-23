@@ -1,6 +1,6 @@
 # Ship: dist/ (bundled extension + webview assets), media/main.css +
 # media/database.svg (loaded at runtime), and production node_modules
-# (sqlite3/mysql2/uuid stay external to the bundle).
+# (mysql2/ssh2 stay external to the bundle).
 .vscode/**
 .vscode-test/**
 .claude/**
@@ -9,10 +9,9 @@ src/**
 out/**
 test/**
 dev/**
-media/main.js
-media/tablePanel.js
-media/vscodeApi.js
-media/tabulator-vscode.css
+media/**
+!media/main.css
+!media/database.svg
 esbuild.js
 tsconfig.json
 ROADMAP.md

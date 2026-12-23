@@ -1,127 +1,79 @@
-/**
- * Detects whether a statement is a simple single-table SELECT — the shape whose
- * result set can be edited in place and written back with UPDATEs, DataGrip
- * style. Deliberately conservative: joins, unions, grouping, DISTINCT, and
- * subqueries all disqualify a statement (a false negative just means the grid
- * stays read-only, while a false positive would write updates to the wrong
- * rows).
- */
+import { SqlDialect } from './identifier';
+import { Token, identifierName, isWord, significantTokens } from './lexer';
 
+/**
+ * Detects whether a statement is a simple single-table SELECT, the shape whose
+ * result rows map one-to-one onto table rows. Deliberately conservative: a
+ * false negative leaves a grid read-only, a false positive writes to the wrong
+ * rows. This only establishes the *shape*; which column each value came from is
+ * taken from the server's own column metadata, never from names in the SQL.
+ */
 export interface SelectSource {
   schema?: string;
   table: string;
 }
 
-const DISQUALIFIERS = /\b(join|union|group\s+by|having|distinct)\b/i;
+const DISQUALIFIERS = [
+  'JOIN', 'STRAIGHT_JOIN', 'UNION', 'INTERSECT', 'EXCEPT', 'GROUP', 'HAVING', 'DISTINCT', 'DISTINCTROW', 'INTO',
+];
+const FROM_CLAUSE_END = ['WHERE', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'LOCK', 'WINDOW'];
 
-// One identifier: `quoted`, "quoted", [quoted], or a bare word.
-const IDENTIFIER = String.raw`(?:\`[^\`]+\`|"[^"]+"|\[[^\]]+\]|[\w$]+)`;
-const FROM_TARGET = new RegExp(String.raw`\bfrom\s+(${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})?)`, 'i');
+export function parseSingleTableSelect(sql: string, dialect: SqlDialect): SelectSource | undefined {
+  const tokens = significantTokens(sql, dialect);
 
-export function parseSingleTableSelect(sql: string): SelectSource | undefined {
-  const stripped = stripComments(sql).trim();
-
-  if (!/^select\b/i.test(stripped)) {
+  if (!isWord(tokens[0], 'SELECT') || tokens.some((token) => token.kind === 'execComment')) {
     return undefined;
   }
-  if (DISQUALIFIERS.test(stripped) || /\(\s*select\b/i.test(stripped)) {
+  if (tokens.some((token) => isWord(token, ...DISQUALIFIERS))) {
     return undefined;
   }
-
-  const match = FROM_TARGET.exec(stripped);
-  if (!match) {
-    return undefined;
-  }
-
-  // Multiple FROM targets ("FROM a, b") make it a join in disguise. A comma in
-  // the rest of the FROM clause (before WHERE/ORDER/LIMIT or the end) rejects.
-  const afterTarget = stripped.slice(match.index + match[0].length);
-  const clauseStart = afterTarget.search(/\b(where|order\s+by|limit|offset)\b/i);
-  const fromTail = clauseStart === -1 ? afterTarget : afterTarget.slice(0, clauseStart);
-  if (fromTail.includes(',')) {
+  // A second SELECT is a subquery, wherever it hides.
+  if (tokens.filter((token) => isWord(token, 'SELECT')).length > 1) {
     return undefined;
   }
 
-  const parts = match[1].split(/\s*\.\s*/).map(unquoteIdentifier);
-  if (parts.length === 2) {
-    return { schema: parts[0], table: parts[1] };
+  const from = indexAtDepthZero(tokens, 0, (token) => isWord(token, 'FROM'));
+  if (from === -1) {
+    return undefined;
   }
-  return { table: parts[0] };
+
+  let index = from + 1;
+  const first = tokens[index];
+  if (!isIdentifier(first)) {
+    return undefined;
+  }
+  let source: SelectSource = { table: identifierName(first) };
+  index += 1;
+  if (tokens[index]?.text === '.' && isIdentifier(tokens[index + 1])) {
+    source = { schema: source.table, table: identifierName(tokens[index + 1]) };
+    index += 2;
+  }
+
+  // The rest of the FROM clause may hold an alias, but not a second table
+  // ("FROM a, b") or a table function's argument list.
+  const clauseEnd = indexAtDepthZero(tokens, index, (token) => isWord(token, ...FROM_CLAUSE_END));
+  const tail = tokens.slice(index, clauseEnd === -1 ? undefined : clauseEnd);
+  if (tail.some((token) => token.text === ',' || token.text === '(')) {
+    return undefined;
+  }
+
+  return source;
 }
 
-function unquoteIdentifier(raw: string): string {
-  const first = raw[0];
-  const last = raw[raw.length - 1];
-  if ((first === '`' && last === '`') || (first === '"' && last === '"') || (first === '[' && last === ']')) {
-    return raw.slice(1, -1);
-  }
-  return raw;
+function isIdentifier(token: Token | undefined): token is Token {
+  return token?.kind === 'word' || token?.kind === 'ident';
 }
 
-/**
- * Remove -- line comments and slash-star block comments so keywords hidden in
- * comments don't disqualify a statement (and commented-out FROMs don't match).
- * String literals are respected so a quoted "--" survives.
- */
-function stripComments(sql: string): string {
-  let out = '';
-  let inSingle = false;
-  let inDouble = false;
-  let inBacktick = false;
-
-  for (let i = 0; i < sql.length; i += 1) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-
-    if (inSingle || inDouble || inBacktick) {
-      out += ch;
-      if (inSingle && ch === "'") {
-        if (next === "'") {
-          out += next;
-          i += 1;
-        } else {
-          inSingle = false;
-        }
-      } else if (inDouble && ch === '"') {
-        if (next === '"') {
-          out += next;
-          i += 1;
-        } else {
-          inDouble = false;
-        }
-      } else if (inBacktick && ch === '`') {
-        inBacktick = false;
-      }
-      continue;
+function indexAtDepthZero(tokens: Token[], from: number, matches: (token: Token) => boolean): number {
+  let depth = 0;
+  for (let index = from; index < tokens.length; index += 1) {
+    if (tokens[index].text === '(') {
+      depth += 1;
+    } else if (tokens[index].text === ')') {
+      depth -= 1;
+    } else if (depth === 0 && matches(tokens[index])) {
+      return index;
     }
-
-    if (ch === '-' && next === '-') {
-      while (i < sql.length && sql[i] !== '\n') {
-        i += 1;
-      }
-      out += '\n';
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
-        i += 1;
-      }
-      i += 1;
-      out += ' ';
-      continue;
-    }
-
-    if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === '`') {
-      inBacktick = true;
-    }
-    out += ch;
   }
-
-  return out;
+  return -1;
 }

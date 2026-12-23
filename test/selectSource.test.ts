@@ -1,5 +1,8 @@
 import { strict as assert } from 'assert';
-import { parseSingleTableSelect } from '../src/sql/selectSource';
+import { parseSingleTableSelect as parse } from '../src/sql/selectSource';
+import { SqlDialect } from '../src/sql/identifier';
+
+const parseSingleTableSelect = (sql: string, dialect: SqlDialect = 'mysql') => parse(sql, dialect);
 
 describe('parseSingleTableSelect', () => {
   it('parses a bare select', () => {
@@ -18,8 +21,8 @@ describe('parseSingleTableSelect', () => {
       schema: 'my db',
       table: 'user table',
     });
-    assert.deepEqual(parseSingleTableSelect('select * from "users"'), { table: 'users' });
-    assert.deepEqual(parseSingleTableSelect('select * from [users]'), { table: 'users' });
+    assert.deepEqual(parseSingleTableSelect('select * from "users"', 'sqlite'), { table: 'users' });
+    assert.deepEqual(parseSingleTableSelect('select * from [users]', 'sqlite'), { table: 'users' });
   });
 
   it('allows WHERE / ORDER BY / LIMIT clauses', () => {

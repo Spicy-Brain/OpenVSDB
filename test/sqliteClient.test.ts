@@ -1,164 +1,112 @@
 import { strict as assert } from 'assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { DatabaseClient } from '../src/db/client';
 import { SqliteClient } from '../src/db/sqliteClient';
-import { SqliteConnectionMeta } from '../src/types';
+import { createSqliteDatabase, runScript } from './helpers/databases';
 
-// True integration tests: with node:sqlite there is no native addon, so the
-// real client runs directly under mocha against a temp database file.
-describe('SqliteClient (node:sqlite)', () => {
-  let dir: string;
-  let filePath: string;
-  let client: SqliteClient;
+// What is particular to SQLite; everything both engines share is covered by
+// databaseClient.test.ts.
+describe('SqliteClient', function () {
+  this.timeout(10_000);
 
-  const meta = (): SqliteConnectionMeta => ({ id: 'test', name: 'Test', type: 'sqlite', filePath });
+  let database: Awaited<ReturnType<typeof createSqliteDatabase>>;
+  let client: DatabaseClient;
+
+  const setUp = async (script: string) => {
+    const session = await client.openSession();
+    await runScript(session, script);
+    await session.dispose();
+  };
+  const rowsOf = async (table: string) =>
+    (await client.queryTableRows({ schema: 'main', table, page: 0, pageSize: 50 }, 'table')).rows;
 
   beforeEach(async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openvsdb-test-'));
-    filePath = path.join(dir, 'test.sqlite');
-    fs.writeFileSync(filePath, '');
-
-    client = await SqliteClient.create(meta());
-    await client.executeRaw(`
-      CREATE TABLE users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE,
-        active BOOLEAN NOT NULL DEFAULT 1,
-        avatar BLOB
-      );
-      CREATE VIEW active_users AS SELECT * FROM users WHERE active = 1;
-      INSERT INTO users (name, email) VALUES ('Ada', 'ada@example.com');
-      INSERT INTO users (name, email) VALUES ('Grace', 'grace@example.com');
-      INSERT INTO users (name, email, avatar) VALUES ('Alan', NULL, x'DEAD');
-    `);
+    database = await createSqliteDatabase();
+    client = await database.open();
   });
 
-  afterEach(async () => {
-    await client.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  afterEach(() => database.cleanUp());
 
   it('rejects a missing database file instead of creating one', async () => {
-    await assert.rejects(
-      SqliteClient.create({ id: 'x', name: 'x', type: 'sqlite', filePath: path.join(dir, 'missing.sqlite') }),
-      /not found/,
-    );
-    assert.equal(fs.existsSync(path.join(dir, 'missing.sqlite')), false);
+    const filePath = path.join(path.dirname(database.filePath), 'missing.sqlite');
+    await assert.rejects(SqliteClient.create({ id: 'x', name: 'x', type: 'sqlite', filePath }, false), /not found/);
+    assert.equal(fs.existsSync(filePath), false);
   });
 
-  it('lists schemas and objects', async () => {
-    assert.deepEqual(await client.listSchemas(), ['main']);
-    const objects = await client.listObjects('main');
+  it('rejects a file that is not a database', async () => {
+    fs.writeFileSync(database.filePath, 'This is a text file, not a database. '.repeat(50));
+    await assert.rejects(async () => {
+      const other = await database.open();
+      await other.listObjects('main');
+    }, /not a database/);
+  });
+
+  it('shows the indexes and triggers of a table in its DDL', async () => {
+    await setUp(`
+      CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+      CREATE INDEX notes_body ON notes (body);
+      CREATE TRIGGER notes_added AFTER INSERT ON notes BEGIN UPDATE notes SET body = body; END;
+    `);
+    const ddl = await client.getDdl('main', 'notes', 'table');
+    assert.match(ddl, /CREATE TABLE notes/);
+    assert.match(ddl, /CREATE INDEX notes_body/);
+    assert.match(ddl, /CREATE TRIGGER notes_added/);
+  });
+
+  it('makes rows with a NULL in their primary key read-only', async () => {
+    await setUp(`
+      CREATE TABLE legacy (code TEXT PRIMARY KEY, label TEXT);
+      INSERT INTO legacy VALUES ('a', 'one'), (NULL, 'two'), (NULL, 'three');
+    `);
+    const rows = await rowsOf('legacy');
     assert.deepEqual(
-      objects.map((object) => `${object.type}:${object.name}`),
-      ['table:users', 'view:active_users'],
+      rows.map(({ key, values }) => [values.label, key !== null]).sort(),
+      [['one', true], ['three', false], ['two', false]],
     );
   });
 
-  it('reads table info with keys and autoincrement', async () => {
-    const info = await client.getTableInfo('main', 'users', 'table');
-    assert.equal(info.readOnly, false);
-    assert.deepEqual(info.writableKey, { kind: 'primary', columns: ['id'] });
-
-    const id = info.columns.find((column) => column.name === 'id');
-    assert.equal(id?.isPrimaryKey, true);
-    assert.equal(id?.isAutoIncrement, true);
-
-    const email = info.columns.find((column) => column.name === 'email');
-    assert.equal(email?.isUniqueKey, true);
-    assert.equal(email?.nullable, true);
-  });
-
-  it('pages rows with filters and a total count', async () => {
-    const result = await client.queryTableRows(
-      {
-        schema: 'main',
-        table: 'users',
-        page: 0,
-        pageSize: 2,
-        filters: [{ column: 'name', operator: 'neq', value: 'Nobody' }],
-        sort: [{ column: 'name', direction: 'asc' }],
-        includeCount: true,
-      },
-      'table',
-    );
-
-    assert.equal(result.totalCount, 3);
-    assert.deepEqual(
-      result.rows.map((row) => row.values.name),
-      ['Ada', 'Alan'],
-    );
-    assert.deepEqual(result.rows[0].key, { kind: 'primary', values: { id: 1 } });
-  });
-
-  it('renders BLOBs as hex', async () => {
-    const result = await client.queryTableRows(
-      { schema: 'main', table: 'users', page: 0, pageSize: 10 },
-      'table',
-    );
-    const alan = result.rows.find((row) => row.values.name === 'Alan');
-    assert.equal(alan?.values.avatar, '0xdead');
-  });
-
-  it('inserts, updates (with boolean coercion), and deletes through row keys', async () => {
-    await client.insertRow({
-      schema: 'main',
-      table: 'users',
-      values: { name: 'Radia', email: 'radia@example.com', active: false },
-    });
-
-    let result = await client.queryTableRows({ schema: 'main', table: 'users', page: 0, pageSize: 10 }, 'table');
-    const radia = result.rows.find((row) => row.values.name === 'Radia');
-    assert.ok(radia && radia.key);
-    assert.equal(radia.values.active, 0);
-
+  it('addresses rows by rowid even when a column is called rowid', async () => {
+    await setUp(`
+      CREATE TABLE odd (rowid TEXT, label TEXT);
+      INSERT INTO odd VALUES ('same', 'first'), ('same', 'second');
+    `);
+    const second = (await rowsOf('odd')).find(({ values }) => values.label === 'second');
+    assert.ok(second?.key);
     await client.updateRows({
       schema: 'main',
-      table: 'users',
-      updates: [{ key: radia.key!, changes: { name: 'Radia Perlman', active: true } }],
+      table: 'odd',
+      updates: [{ key: second.key, changes: { label: 'changed' }, original: { label: 'second' } }],
     });
-
-    result = await client.queryTableRows({ schema: 'main', table: 'users', page: 0, pageSize: 10 }, 'table');
-    const renamed = result.rows.find((row) => row.values.name === 'Radia Perlman');
-    assert.ok(renamed);
-    assert.equal(renamed.values.active, 1);
-
-    await client.deleteRows({ schema: 'main', table: 'users', keys: [renamed.key!] });
-    result = await client.queryTableRows(
-      { schema: 'main', table: 'users', page: 0, pageSize: 10, includeCount: true },
-      'table',
-    );
-    assert.equal(result.totalCount, 3);
+    assert.deepEqual((await rowsOf('odd')).map(({ values }) => values.label), ['first', 'changed']);
   });
 
-  it('executes raw multi-statement scripts with row and DML results', async () => {
-    const results = await client.executeRaw(
-      "INSERT INTO users (name) VALUES ('Vint'); SELECT name FROM users ORDER BY id",
-    );
-
-    assert.equal(results.length, 2);
-    assert.equal(results[0].affectedRows, 1);
-    assert.equal(typeof results[0].lastInsertId, 'number');
-    assert.deepEqual(results[1].columns, ['name']);
-    assert.equal(results[1].rowCount, 4);
+  it('reads a WAL database on a read-only connection', async () => {
+    await setUp('PRAGMA journal_mode = WAL; CREATE TABLE t (a); INSERT INTO t VALUES (1)');
+    const reader = await database.open({ readOnly: true });
+    const { rows } = await reader.queryTableRows({ schema: 'main', table: 't', page: 0, pageSize: 10 }, 'table');
+    assert.equal(rows.length, 1);
   });
 
-  it('treats views as read-only', async () => {
-    const info = await client.getTableInfo('main', 'active_users', 'view');
-    assert.equal(info.readOnly, true);
-    assert.equal(info.writableKey.kind, 'none');
-    // Writes are rejected even if something bypasses the UI's readOnly gate.
-    await assert.rejects(
-      client.insertRow({ schema: 'main', table: 'active_users', values: { name: 'x' } }),
-      /view/i,
+  it('does not hold up the extension host while a query runs', async () => {
+    const session = await client.openSession();
+    const slow = session.run(
+      'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 50000000) SELECT sum(i) FROM n',
+      { maxRows: 1 },
     );
-  });
+    const cancelled = assert.rejects(slow, /cancelled/i);
 
-  it('returns DDL from sqlite_master', async () => {
-    const ddl = await client.getDdl('main', 'users', 'table');
-    assert.match(ddl, /CREATE TABLE users/);
-    assert.match(ddl, /PRAGMA table_info/);
+    let longestGap = 0;
+    let last = performance.now();
+    for (let tick = 0; tick < 20; tick += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      longestGap = Math.max(longestGap, performance.now() - last);
+      last = performance.now();
+    }
+    // Anything else on the same connection stays usable as well.
+    assert.deepEqual(await client.listObjects('main'), []);
+    await session.cancel();
+    await cancelled;
+    assert.ok(longestGap < 200, `the event loop stood still for ${Math.round(longestGap)} ms`);
   });
 });

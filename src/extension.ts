@@ -3,49 +3,78 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { toSshEndpoint, type OpenVsdbApi } from './api';
 import { registerLanguageModelTools } from './ai/lmTools';
+import { ConsoleManager } from './console/consoleManager';
 import { DbClientManager } from './db/clientManager';
+import { EnvSuggestions } from './laravel/envSuggestions';
+import { SshHostTrust } from './ssh/hostTrust';
 import { ConnectionStore } from './state/connectionStore';
 import { QueryHistoryStore } from './state/queryHistoryStore';
+import { SchemaCache } from './state/schemaCache';
 import { ExplorerViewProvider } from './webview/explorerPanel';
-import { QueryPanelManager } from './webview/queryPanelManager';
-import { SqlDocumentRunner } from './webview/sqlDocumentRunner';
 import { TablePanelManager } from './webview/tablePanelManager';
 
 export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
   const connectionStore = new ConnectionStore(context);
   const queryHistory = new QueryHistoryStore(context);
-  const clientManager = new DbClientManager(connectionStore);
+  const hostTrust = new SshHostTrust(context.globalState);
+  const clientManager = new DbClientManager(connectionStore, hostTrust);
+  const schemaCache = new SchemaCache(clientManager);
   const tablePanels = new TablePanelManager(context, connectionStore, clientManager);
-  const queryPanels = new QueryPanelManager(context, connectionStore, clientManager, tablePanels, queryHistory);
-  const explorer = new ExplorerViewProvider(context, connectionStore, clientManager, tablePanels, queryPanels);
-  const sqlRunner = new SqlDocumentRunner(connectionStore, queryPanels);
+  const consoles = new ConsoleManager(context, connectionStore, clientManager, queryHistory, schemaCache);
+  const suggestions = new EnvSuggestions(context.workspaceState, connectionStore);
+  const explorer = new ExplorerViewProvider(
+    context,
+    connectionStore,
+    clientManager,
+    tablePanels,
+    consoles,
+    suggestions,
+    hostTrust,
+  );
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(ExplorerViewProvider.viewId, explorer, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    // What a SQL document changed should show up everywhere else.
+    consoles.onDidChangeDatabase(({ connectionId, structureChanged }) => {
+      void tablePanels.refreshConnection(connectionId);
+      if (structureChanged) {
+        void explorer.refresh();
+      }
+    }),
+    suggestions.onDidChange(() => void explorer.refresh()),
   );
 
   context.subscriptions.push(
     vscode.commands.registerCommand('dbExplorer.open', () => explorer.focus()),
     vscode.commands.registerCommand('dbExplorer.refresh', async () => {
+      schemaCache.invalidate();
       await Promise.all([explorer.refresh(), tablePanels.refreshAll()]);
     }),
     vscode.commands.registerCommand('dbExplorer.addConnection', () => {
       explorer.requestAddConnection();
     }),
+    vscode.commands.registerCommand('dbExplorer.addLaravelConnection', () => explorer.addLaravelConnection()),
+    vscode.commands.registerCommand('dbExplorer.forgetSshHostKey', () => hostTrust.promptAndForget()),
     vscode.commands.registerCommand('dbExplorer.clearQueryHistory', async () => {
-      await queryHistory.clear();
-      void vscode.window.showInformationMessage('OpenVSDB query history cleared.');
+      const clear = 'Clear History';
+      const answer = await vscode.window.showWarningMessage(
+        'Clear the query history of all connections?',
+        { modal: true },
+        clear,
+      );
+      if (answer === clear) {
+        await queryHistory.clear();
+      }
     }),
   );
 
-  sqlRunner.register(context);
   registerLanguageModelTools(context, connectionStore, clientManager);
 
   // Deep links: vscode://<extension-id>/open?connection=<name-or-id>
-  // [&schema=…&table=…&type=view] — opens a table grid, or a query console
-  // when no table is given.
+  // [&schema=…&table=…&type=view] — opens a table grid, or a new SQL
+  // document when no table is given.
   context.subscriptions.push(
     vscode.window.registerUriHandler({
       handleUri: async (uri) => {
@@ -66,7 +95,7 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
 
         const table = params.get('table');
         if (!table) {
-          await queryPanels.openQueryPanel(connection.id);
+          await consoles.newQuery(connection.id);
           return;
         }
 
@@ -95,7 +124,7 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
         debounce = setTimeout(() => {
           explorer.reloadWebview();
           tablePanels.reloadWebviews();
-          queryPanels.reloadWebviews();
+          consoles.reloadWebviews();
         }, 300);
       });
 
@@ -113,8 +142,9 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
   context.subscriptions.push(
     new vscode.Disposable(() => {
       explorer.dispose();
+      suggestions.dispose();
       tablePanels.dispose();
-      queryPanels.dispose();
+      consoles.dispose();
       void clientManager.disposeAll();
     }),
   );

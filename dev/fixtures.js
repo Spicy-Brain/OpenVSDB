@@ -3,24 +3,50 @@
 // each webview request maps to an array of extension events dispatched back.
 // The table fixture is mutable, so edits/inserts/deletes behave like a live DB.
 //
-// Loaded before the webview bundle by dev/table.html and dev/explorer.html,
-// which set window.__dbxSurface to 'table' or 'explorer'.
+// Loaded before the webview bundle by the dev/*.html pages, which set
+// window.__dbxSurface. Add ?prod, ?readonly (table), or ?single (query) to the
+// address to see those states.
 (() => {
   const FIRST = ['Ada', 'Grace', 'Alan', 'Edsger', 'Barbara', 'Donald', 'Margaret', 'Tony', 'Radia', 'Vint'];
   const LAST = ['Lovelace', 'Hopper', 'Turing', 'Dijkstra', 'Liskov', 'Knuth', 'Hamilton', 'Hoare', 'Perlman', 'Cerf'];
   const ROLES = ['Owner', 'Admin', 'Member', 'Viewer'];
 
+  const column = (name, dataType, options = {}) => ({
+    name,
+    dataType,
+    nullable: false,
+    isPrimaryKey: false,
+    isUniqueKey: false,
+    isAutoIncrement: false,
+    isGenerated: false,
+    isBinary: false,
+    isEditable: true,
+    ...options,
+  });
+
   const columns = [
-    { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true, isUniqueKey: true, isAutoIncrement: true },
-    { name: 'name', dataType: 'TEXT', nullable: false, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'email', dataType: 'TEXT', nullable: true, isPrimaryKey: false, isUniqueKey: true, isAutoIncrement: false },
-    { name: 'role', dataType: 'TEXT', nullable: false, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'active', dataType: 'tinyint(1)', nullable: false, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'score', dataType: 'double', nullable: true, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'payload', dataType: 'json', nullable: true, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'created_at', dataType: 'datetime', nullable: false, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
-    { name: 'notes', dataType: 'TEXT', nullable: true, isPrimaryKey: false, isUniqueKey: false, isAutoIncrement: false },
+    column('id', 'INTEGER', { isPrimaryKey: true, isUniqueKey: true, isAutoIncrement: true }),
+    column('name', 'TEXT'),
+    column('email', 'TEXT', { nullable: true, isUniqueKey: true }),
+    column('role', 'TEXT', { defaultValue: "'Member'" }),
+    column('account_id', 'INTEGER', { nullable: true }),
+    column('active', 'tinyint(1)', { defaultValue: '1' }),
+    column('score', 'double', { nullable: true }),
+    // A dot and markup in a name must be shown as they are.
+    column('meta.payload', 'json', { nullable: true }),
+    column('created_at', 'datetime'),
+    column('<b>notes</b>', 'TEXT', { nullable: true }),
+    column('initials', 'TEXT', { nullable: true, isGenerated: true }),
   ];
+
+  const relations = {
+    references: [
+      { constraint: 'fk_account', schema: 'main', table: 'accounts', columns: [{ local: 'account_id', foreign: 'id' }] },
+    ],
+    referencedBy: [
+      { constraint: 'fk_events', schema: 'main', table: 'events', columns: [{ local: 'id', foreign: 'user_id' }] },
+    ],
+  };
 
   let nextId = 138;
   const rows = [];
@@ -32,14 +58,16 @@
       name: `${first} ${last}`,
       email: i % 9 === 0 ? null : `${first.toLowerCase()}.${last.toLowerCase()}${i}@example.com`,
       role: ROLES[i % ROLES.length],
+      account_id: i % 4 === 0 ? null : (i % 12) + 1,
       active: i % 3 === 0 ? 0 : 1,
       score: i % 7 === 0 ? null : Math.round(((i * 37) % 1000) + ((i * 13) % 10) * 0.1 * 10) / 10,
-      payload:
+      'meta.payload':
         i % 11 === 0
           ? JSON.stringify({ plan: 'pro', flags: { beta: i % 2 === 0, seats: i % 20 }, tags: ['alpha', 'db'] })
           : null,
       created_at: `2026-0${(i % 6) + 1}-${String((i % 27) + 1).padStart(2, '0')} 0${i % 10}:${String((i * 7) % 60).padStart(2, '0')}:00`,
-      notes: i % 5 === 0 ? `Imported batch ${Math.ceil(i / 20)} — needs review` : null,
+      '<b>notes</b>': i % 5 === 0 ? `Imported batch ${Math.ceil(i / 20)}\nneeds review` : null,
+      initials: `${first[0]}${last[0]}`,
     });
   }
 
@@ -49,7 +77,8 @@
     objectType: 'table',
     columns,
     writableKey: { kind: 'primary', columns: ['id'] },
-    readOnly: false,
+    readOnly: location.search.includes('readonly'),
+    readOnlyReason: 'This connection is read-only.',
   });
 
   function toRowData(record) {
@@ -88,6 +117,30 @@
     return list.filter((record) => filters.every((filter) => matchesFilter(record, filter)));
   }
 
+  const literal = (value) =>
+    value === null ? 'NULL' : typeof value === 'number' ? String(value) : `'${String(value).replaceAll("'", "''")}'`;
+
+  function updateSql(table, changes, id) {
+    const sets = Object.entries(changes).map(([name, value]) => `"${name}" = ${literal(value)}`);
+    return `UPDATE "main"."${table}" SET ${sets.join(', ')} WHERE "id" = ${id};`;
+  }
+
+  /** Rows, then the count, as the host sends them. */
+  function table(query, extra = {}) {
+    const { totalCount, ...data } = tableData(query);
+    return [{ ...data, background: false, ...extra }, { kind: 'tableCount', totalCount }];
+  }
+
+  // Tests call these to act as another client of the same database.
+  window.__dbxFixtures = {
+    rows,
+    refreshInBackground() {
+      for (const data of table(lastQuery, { background: true })) {
+        window.dispatchEvent(new MessageEvent('message', { data }));
+      }
+    },
+  };
+
   function tableData(query = {}) {
     const page = Math.max(0, query.page || 0);
     const pageSize = Math.max(1, query.pageSize || 50);
@@ -112,8 +165,9 @@
     return {
       kind: 'tableData',
       connectionId: 'fixture-conn',
-      environment: 'prod',
+      environment: location.search.includes('prod') ? 'prod' : 'local',
       info: tableInfo(),
+      relations,
       rows: filtered.slice(page * pageSize, page * pageSize + pageSize).map(toRowData),
       page,
       pageSize,
@@ -130,29 +184,49 @@
     switch (message.kind) {
       case 'ready':
       case 'refreshTable':
-        return [tableData(lastQuery)];
+        return table(lastQuery);
 
       case 'queryTableRows':
+        if (/^bad/.test(message.where ?? '')) {
+          return [{ kind: 'error', message: 'no such column: bad' }];
+        }
         lastQuery = message;
-        return [tableData(message)];
+        return table(message);
 
       case 'insertRow': {
+        if (!message.payload.values.name) {
+          return [{ kind: 'error', message: 'NOT NULL constraint failed: users.name' }];
+        }
         rows.push({ ...blankRecord(), ...message.payload.values, id: nextId++ });
-        return [{ kind: 'mutationApplied', message: 'Row inserted.' }, tableData(lastQuery)];
+        return [{ kind: 'mutationApplied', mutation: 'insert', message: 'Row inserted.' }, ...table(lastQuery)];
       }
 
       case 'duplicateRow': {
-        const source = message.row.values;
-        rows.push({ ...blankRecord(), ...source, id: nextId++ });
-        return [{ kind: 'mutationApplied', message: 'Row duplicated.' }, tableData(lastQuery)];
+        rows.push({ ...blankRecord(), ...message.row.values, id: nextId++ });
+        return [{ kind: 'mutationApplied', mutation: 'duplicate', message: 'Row duplicated.' }, ...table(lastQuery)];
       }
 
+      case 'previewUpdates':
+        return [{
+          kind: 'updatePreview',
+          statements: message.payload.updates.map(({ key, changes }) => updateSql('users', changes, key.values.id)),
+        }];
+
       case 'updateRows': {
-        for (const update of message.payload.updates) {
-          const target = rows.find((record) => record.id === update.key.values.id);
-          if (target) Object.assign(target, update.changes);
+        const found = message.payload.updates.map((update) => ({
+          ...update,
+          target: rows.find((record) => record.id === update.key.values.id),
+        }));
+        // All or nothing, like the host.
+        const conflict = found.some(
+          ({ target, original }) =>
+            !target || Object.entries(original).some(([name, value]) => String(target[name]) !== String(value)),
+        );
+        if (conflict) {
+          return [{ kind: 'error', message: 'A row was changed by someone else since it was loaded. Nothing was saved.' }];
         }
-        return [{ kind: 'mutationApplied', message: 'Changes applied.' }, tableData(lastQuery)];
+        found.forEach(({ target, changes }) => Object.assign(target, changes));
+        return [{ kind: 'mutationApplied', mutation: 'update', message: 'Changes applied.' }, ...table(lastQuery)];
       }
 
       case 'deleteRows': {
@@ -160,8 +234,14 @@
         for (let i = rows.length - 1; i >= 0; i -= 1) {
           if (ids.has(rows[i].id)) rows.splice(i, 1);
         }
-        return [{ kind: 'mutationApplied', message: `${ids.size} row(s) deleted.` }, tableData(lastQuery)];
+        return [
+          { kind: 'mutationApplied', mutation: 'delete', message: `${ids.size} row(s) deleted.` },
+          ...table(lastQuery),
+        ];
       }
+
+      case 'openRelated':
+        return [{ kind: 'info', message: `[harness] Would open ${message.table} where ${JSON.stringify(message.filters)}` }];
 
       case 'viewDdl':
         return [{
@@ -188,7 +268,7 @@
   }
 
   function blankRecord() {
-    return { id: 0, name: '', email: null, role: 'Member', active: 1, score: null, payload: null, created_at: '2026-07-02 00:00:00', notes: null };
+    return { id: 0, name: '', email: null, role: 'Member', account_id: null, active: 1, score: null, 'meta.payload': null, created_at: '2026-07-02 00:00:00', '<b>notes</b>': null, initials: null };
   }
 
   const connections = [
@@ -243,6 +323,7 @@
       connectionType: 'mysql',
       name: 'Production API',
       environment: 'prod',
+      readOnly: true,
       status: 'disconnected',
       schemas: [],
     },
@@ -257,8 +338,12 @@
     },
   ];
 
+  let suggestions = [
+    { id: 'env-1', name: 'Bookshop', detail: 'sail@127.0.0.1:33061/bookshop (mysql:3306 in Docker is 127.0.0.1:33061 from here)', environment: 'local' },
+  ];
+
   function treeState() {
-    return { kind: 'state', connections, tree: treeNodes, folders };
+    return { kind: 'state', connections, tree: treeNodes, folders, suggestions };
   }
 
   function handleExplorerMessage(message) {
@@ -286,8 +371,13 @@
       case 'importSql':
         return [{ kind: 'info', message: '[harness] Would import a SQL file (host-side dialog).' }];
 
-      case 'openQueryPanel':
-        return [{ kind: 'info', message: '[harness] Would open a query panel — see dev/query.html.' }];
+      case 'newQuery':
+        return [{ kind: 'info', message: '[harness] Would open a SQL document in an editor tab.' }];
+
+      case 'addSuggestion':
+      case 'dismissSuggestion':
+        suggestions = suggestions.filter((item) => item.id !== message.id);
+        return [treeState()];
 
       case 'testConnection': {
         const conn = message.connection;
@@ -302,7 +392,10 @@
       }
 
       case 'saveConnection':
-        return [{ kind: 'info', message: `[harness] Connection "${message.connection.name}" saved (not persisted).` }, treeState()];
+        if (!message.connection.name) {
+          return [{ kind: 'error', message: 'Connection name is required.' }];
+        }
+        return [{ kind: 'connectionSaved' }, { kind: 'info', message: `[harness] Connection "${message.connection.name}" saved (not persisted).` }, treeState()];
 
       case 'removeConnection':
         return [{ kind: 'info', message: '[harness] Connection removed (not persisted).' }, treeState()];
@@ -392,83 +485,109 @@
     }
   }
 
+  // The results panel shows one editable SELECT, one plain one, a write, and
+  // an error, inside an open transaction.
+  const consoleState = {
+    kind: 'consoleState',
+    source: 'orders.sql',
+    connectionName: 'Northwind Mobile',
+    dialect: 'sqlite',
+    environment: location.search.includes('prod') ? 'prod' : 'staging',
+    readOnly: false,
+    rowLimit: 1000,
+    running: false,
+    transactionOpen: true,
+  };
+
+  let runId = 0;
+
+  function queryResults() {
+    runId += 1;
+    const text = (nullable) => ({ dataType: 'TEXT', nullable, isBinary: false });
+    const results = [
+      {
+        statementIndex: 0,
+        sql: 'SELECT id, name, email, role, score\nFROM users',
+        columns: ['id', 'name', 'email', 'role', 'score'],
+        rows: rows.slice(0, 20).map((r) => [r.id, r.name, r.email, r.role, r.score]),
+        rowCount: 20,
+        truncated: true,
+        durationMs: 12,
+        editable: {
+          table: 'users',
+          columns: [null, text(false), text(true), text(false), { dataType: 'double', nullable: true, isBinary: false }],
+          lockedRows: [2],
+        },
+      },
+      {
+        statementIndex: 1,
+        sql: "SELECT count(*), count(*), '<b>x</b>' AS \"a.b\" FROM users",
+        columns: ['count(*)', 'count(*)', 'a.b'],
+        rows: [[137, '9007199254740993', '<b>x</b>']],
+        rowCount: 1,
+        truncated: false,
+        durationMs: 3,
+      },
+      {
+        statementIndex: 2,
+        sql: 'UPDATE users SET active = 1',
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        affectedRows: 137,
+        durationMs: 1250,
+      },
+    ];
+    if (location.search.includes('single')) {
+      return { kind: 'queryResults', runId, results: results.slice(0, 1) };
+    }
+    return {
+      kind: 'queryResults',
+      runId,
+      results,
+      error: { message: 'no such table: nope', sql: 'SELECT * FROM nope', line: 9, cancelled: false },
+    };
+  }
+
   function handleQueryMessage(message) {
     switch (message.kind) {
       case 'ready':
-        return [{ kind: 'queryConfig', connectionName: 'Northwind Mobile', dialect: 'sqlite', environment: 'staging' }];
+        return [consoleState, queryResults()];
 
-      case 'pickQueryHistory':
-        return [
-          { kind: 'info', message: '[harness] Host would show a QuickPick over query history.' },
-          { kind: 'insertSql', sql: "select id, name, role from users where role = 'Owner' limit 10" },
-        ];
+      case 'runAgain':
+        return [{ ...consoleState, running: true }, consoleState, queryResults()];
 
-      case 'runQuery': {
-        const statements = message.sql
-          .split(';')
-          .map((part) => part.trim())
-          .filter(Boolean);
+      case 'commit':
+      case 'rollback':
+        consoleState.transactionOpen = false;
+        return [consoleState, { kind: 'info', message: `[harness] ${message.kind}` }];
 
-        const results = statements.map((statement, index) => {
-          if (/^(select|pragma|with|show|explain|values)\b/i.test(statement)) {
-            const subset = rows.slice(0, 20);
-            return {
-              statementIndex: index,
-              columns: ['id', 'name', 'email', 'role', 'score'],
-              rows: subset.map((r) => [r.id, r.name, r.email, r.role, r.score]),
-              rowCount: subset.length,
-              durationMs: 3 + index,
-            };
-          }
-          return {
-            statementIndex: index,
-            columns: [],
-            rows: [],
-            rowCount: 0,
-            affectedRows: 3,
-            lastInsertId: nextId,
-            durationMs: 2 + index,
-          };
-        });
+      case 'setRowLimit':
+        consoleState.rowLimit = message.rowLimit;
+        return [consoleState];
 
-        // The host marks simple single-table SELECTs as editable; the harness
-        // treats every row-producing fixture result as `main.users`.
-        const editable = results.map((result) =>
-          result.columns.length
-            ? {
-                schema: 'main',
-                table: 'users',
-                keyKind: 'primary',
-                keyColumns: ['id'],
-                columns: [
-                  { name: 'id', editable: false, nullable: false, dataType: 'INTEGER' },
-                  { name: 'name', editable: true, nullable: false, dataType: 'TEXT' },
-                  { name: 'email', editable: true, nullable: true, dataType: 'TEXT' },
-                  { name: 'role', editable: true, nullable: false, dataType: 'TEXT' },
-                  { name: 'score', editable: true, nullable: true, dataType: 'double' },
-                ],
-              }
-            : null,
-        );
-
-        return results.length
-          ? [{ kind: 'queryResults', results, editable }]
-          : [{ kind: 'error', message: 'Nothing to run.' }];
-      }
-
-      case 'updateQueryRows': {
-        for (const update of message.payload.updates) {
-          const target = rows.find((record) => record.id === update.key.values.id);
-          if (target) Object.assign(target, update.changes);
-        }
-        return [{ kind: 'mutationApplied', message: 'Changes applied.' }];
-      }
-
-      case 'exportResults':
+      case 'previewEdits': {
+        const names = ['id', 'name', 'email', 'role', 'score'];
         return [{
-          kind: 'info',
-          message: `[harness] Would export result set ${message.statementIndex + 1} (host-side QuickPicks).`,
+          kind: 'updatePreview',
+          runId: message.runId,
+          resultIndex: message.resultIndex,
+          statements: message.edits.map(({ rowIndex, changes }) =>
+            updateSql(
+              'users',
+              Object.fromEntries(Object.entries(changes).map(([index, value]) => [names[index], value])),
+              rows[rowIndex].id,
+            ),
+          ),
         }];
+      }
+
+      case 'applyEdits':
+        return [{ kind: 'editsApplied', runId: message.runId, resultIndex: message.resultIndex, rows: message.edits }];
+
+      case 'exportResult':
+        return [{ kind: 'info', message: `[harness] Would export result ${message.resultIndex + 1}.` }];
 
       default:
         return [{ kind: 'info', message: `[harness] Unhandled request: ${message.kind}` }];

@@ -1,14 +1,20 @@
 import * as vscode from 'vscode';
+import { confirmOnProduction } from '../confirmProduction';
 import { DbClientManager } from '../db/clientManager';
 import { testConnection } from '../db/testConnection';
 import { promptAndExportDatabase } from '../export/exportService';
-import { splitSqlStatements } from '../sql/statements';
+import { ConsoleManager } from '../console/consoleManager';
+import { defaultSchemaOf } from '../console/completionProvider';
+import { EnvSuggestions } from '../laravel/envSuggestions';
+import { ImportOutcome, decodeScript, importScript } from '../sql/scriptImport';
+import { allowedOnReadOnly, lineAt, splitStatements } from '../sql/statements';
+import { HostTrust } from '../ssh/hostTrust';
 import { ConnectionStore } from '../state/connectionStore';
-import { ConnectionInput, ConnectionMeta, ConnectionTreeNode } from '../types';
+import { ConnectionInput, ConnectionMeta, ConnectionTreeNode, isConnectionReadOnly } from '../types';
 import { SidebarExtensionEvent, SidebarWebviewRequest } from './protocol';
-import { QueryPanelManager } from './queryPanelManager';
 import { TablePanelManager } from './tablePanelManager';
-import { renderWebviewHtml, toUserError } from './utils';
+import { toUserError } from '../userError';
+import { renderWebviewHtml } from './utils';
 
 /**
  * The Database Explorer as a sidebar webview view. Hosts connection management
@@ -25,13 +31,17 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   private pendingAddConnection = false;
   /** Last explicit-connect failure per connection, shown on the tree card. */
   private readonly connectErrors = new Map<string, string>();
+  /** Bumped by every tree load, so a slow one cannot replace a newer one. */
+  private stateVersion = 0;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly connectionStore: ConnectionStore,
     private readonly clientManager: DbClientManager,
     private readonly tablePanels: TablePanelManager,
-    private readonly queryPanels: QueryPanelManager,
+    private readonly consoles: ConsoleManager,
+    private readonly suggestions: EnvSuggestions,
+    private readonly hostTrust: HostTrust,
   ) {}
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -133,8 +143,11 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
           return;
 
         case 'disconnectConnection':
-          // Closes the client (pools, SSH tunnels); open grids/query panels on
-          // this connection stay open and will reconnect on their next action.
+          // Closes the client (pools, SSH tunnels). Open grids and SQL documents
+          // stay open and reconnect on their next action.
+          if (!(await this.confirmLosingTransactions(message.connectionId, 'Disconnect'))) {
+            return;
+          }
           await this.clientManager.invalidate(message.connectionId);
           this.connectErrors.delete(message.connectionId);
           await this.postState(message.requestId);
@@ -180,13 +193,23 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
           await this.importSql(message.connectionId, message.requestId);
           return;
 
-        case 'openQueryPanel':
-          await this.queryPanels.openQueryPanel(message.connectionId);
+        case 'newQuery':
+          await this.consoles.newQuery(message.connectionId);
+          return;
+
+        case 'addSuggestion':
+          await this.addSuggestion(message.id, message.requestId);
+          return;
+
+        case 'dismissSuggestion':
+          await this.suggestions.dismiss(message.id);
+          await this.postState(message.requestId);
           return;
 
         case 'testConnection': {
           const result = await testConnection(
             message.connection,
+            this.hostTrust,
             () =>
               message.connection.type === 'mysql' && message.connection.id
                 ? this.connectionStore.getMySqlPassword(message.connection.id)
@@ -212,9 +235,6 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
             pageSize: message.pageSize,
           });
           return;
-
-        default:
-          this.assertNever(message);
       }
     } catch (error) {
       const { message: text, details } = toUserError(error);
@@ -223,12 +243,18 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   private async postState(requestId?: string): Promise<void> {
-    const [tree, connections, folders] = await Promise.all([
+    this.stateVersion += 1;
+    const version = this.stateVersion;
+    const [tree, connections, folders, suggestions] = await Promise.all([
       this.buildTree(),
       this.connectionStore.listConnections(),
       this.connectionStore.listFolders(),
+      // An extra; the sidebar must work without it.
+      this.suggestions.list().catch(() => []),
     ]);
-    this.postEvent({ kind: 'state', tree, connections, folders }, requestId);
+    if (version === this.stateVersion) {
+      this.postEvent({ kind: 'state', tree, connections, folders, suggestions }, requestId);
+    }
   }
 
   // Folder names come from native input boxes: webview prompt() is blocked in
@@ -291,55 +317,35 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   private async buildConnectionNode(connection: ConnectionMeta): Promise<ConnectionTreeNode> {
+    const node = {
+      connectionId: connection.id,
+      connectionType: connection.type,
+      name: connection.name,
+      folderId: connection.folderId,
+      environment: connection.environment,
+      readOnly: isConnectionReadOnly(connection),
+      schemas: [],
+    };
     // No client yet: stay disconnected instead of eagerly connecting to every
     // database when the sidebar loads. A failed explicit connect is remembered
     // so the card can show why.
     if (!this.clientManager.hasClient(connection.id)) {
-      const lastError = this.connectErrors.get(connection.id);
-      return {
-        connectionId: connection.id,
-        connectionType: connection.type,
-        name: connection.name,
-        folderId: connection.folderId,
-        environment: connection.environment,
-        status: lastError ? 'error' : 'disconnected',
-        message: lastError,
-        schemas: [],
-      };
+      const message = this.connectErrors.get(connection.id);
+      return { ...node, status: message ? 'error' : 'disconnected', message };
     }
 
     try {
       const client = await this.clientManager.getClient(connection.id);
-      const schemas = await client.listSchemas();
-
-      const schemaNodes = [] as ConnectionTreeNode['schemas'];
-      for (const schema of schemas) {
+      const schemas: ConnectionTreeNode['schemas'] = [];
+      for (const schema of await client.listSchemas()) {
         const objects = await client.listObjects(schema);
         if (objects.length > 0) {
-          schemaNodes.push({ name: schema, objects });
+          schemas.push({ name: schema, objects });
         }
       }
-
-      return {
-        connectionId: connection.id,
-        connectionType: connection.type,
-        name: connection.name,
-        folderId: connection.folderId,
-        environment: connection.environment,
-        status: 'connected',
-        schemas: schemaNodes,
-      };
+      return { ...node, status: 'connected', schemas };
     } catch (error) {
-      return {
-        connectionId: connection.id,
-        connectionType: connection.type,
-        name: connection.name,
-        folderId: connection.folderId,
-        environment: connection.environment,
-        status: 'error',
-        message: toUserError(error).message,
-        schemas: [],
-      };
+      return { ...node, status: 'error', message: toUserError(error).message };
     }
   }
 
@@ -348,6 +354,13 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
    * so this doubles as a "reload connection": fresh client, fresh schema list.
    */
   private async connectConnection(connectionId: string, requestId?: string): Promise<void> {
+    if (await this.confirmLosingTransactions(connectionId, 'Reload')) {
+      await this.reconnect(connectionId);
+    }
+    await this.postState(requestId);
+  }
+
+  private async reconnect(connectionId: string): Promise<void> {
     await this.clientManager.invalidate(connectionId);
     try {
       await this.clientManager.getClient(connectionId);
@@ -355,7 +368,20 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     } catch (error) {
       this.connectErrors.set(connectionId, toUserError(error).message);
     }
-    await this.postState(requestId);
+  }
+
+  /** Closing a connection undoes whatever its SQL documents have not committed. */
+  private async confirmLosingTransactions(connectionId: string, action: string): Promise<boolean> {
+    const count = this.clientManager.openTransactionCount(connectionId);
+    if (count === 0) {
+      return true;
+    }
+    const answer = await vscode.window.showWarningMessage(
+      `${count === 1 ? 'A transaction is' : `${count} transactions are`} still open on this connection.`,
+      { modal: true, detail: 'Uncommitted changes will be rolled back.' },
+      action,
+    );
+    return answer === action;
   }
 
   private async saveConnection(
@@ -364,18 +390,16 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     requestId?: string,
   ): Promise<void> {
     const normalized = normalizeConnectionInput(input, mode);
+    if (normalized.id && !(await this.confirmLosingTransactions(normalized.id, 'Save and Reconnect'))) {
+      this.postEvent({ kind: 'operationCancelled' }, requestId);
+      return;
+    }
     const saved = await this.connectionStore.upsertConnection(normalized);
-    await this.clientManager.invalidate(saved.id);
+    this.postEvent({ kind: 'connectionSaved' }, requestId);
 
     // Connect right away: the user just acted on this connection and expects
     // to see its tree (or the failure) without a second click.
-    try {
-      await this.clientManager.getClient(saved.id);
-      this.connectErrors.delete(saved.id);
-    } catch (error) {
-      this.connectErrors.set(saved.id, toUserError(error).message);
-    }
-
+    await this.reconnect(saved.id);
     this.postEvent(
       {
         kind: 'info',
@@ -384,15 +408,36 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
       requestId,
     );
 
-    await Promise.all([this.postState(requestId), this.tablePanels.refreshConnection(saved.id)]);
+    await Promise.all([
+      this.postState(requestId),
+      this.tablePanels.refreshConnection(saved.id),
+      this.consoles.connectionChanged(saved.id),
+    ]);
+  }
+
+  /** Command: choose among the databases of the workspace's Laravel projects. */
+  async addLaravelConnection(): Promise<void> {
+    const id = await this.suggestions.pick();
+    if (id !== undefined) {
+      await this.addSuggestion(id);
+      await this.focus();
+    }
+  }
+
+  private async addSuggestion(id: string, requestId?: string): Promise<void> {
+    await this.saveConnection(await this.suggestions.resolve(id), 'add', requestId);
   }
 
   private async removeConnection(connectionId: string, requestId?: string): Promise<void> {
     const connection = await this.connectionStore.getConnection(connectionId);
     const name = connection?.name ?? 'this connection';
+    const open = this.clientManager.openTransactionCount(connectionId);
     const choice = await vscode.window.showWarningMessage(
       `Remove connection "${name}"?`,
-      { modal: true },
+      {
+        modal: true,
+        detail: open > 0 ? 'It has a transaction open. Uncommitted changes will be rolled back.' : undefined,
+      },
       'Remove',
     );
     if (choice !== 'Remove') {
@@ -403,7 +448,7 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     await this.clientManager.invalidate(connectionId);
     this.connectErrors.delete(connectionId);
     this.tablePanels.closeConnectionPanels(connectionId);
-    this.queryPanels.closeConnectionPanels(connectionId);
+    await this.consoles.connectionChanged(connectionId);
 
     this.postEvent({ kind: 'info', message: 'Connection removed.' }, requestId);
     await this.postState(requestId);
@@ -434,42 +479,82 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
       return;
     }
 
-    const bytes = await vscode.workspace.fs.readFile(fileUri);
-    const sql = Buffer.from(bytes).toString('utf8');
-    const statementCount = splitSqlStatements(sql).length;
-    if (statementCount === 0) {
+    const script = decodeScript(await vscode.workspace.fs.readFile(fileUri));
+    const statements = splitStatements(script, connection.type);
+    if (statements.length === 0) {
       this.postEvent({ kind: 'info', message: 'The selected file contains no SQL statements.' }, requestId);
       return;
     }
+    if (
+      isConnectionReadOnly(connection) &&
+      statements.some((statement) => !allowedOnReadOnly(statement.sql, connection.type))
+    ) {
+      throw new Error(
+        `"${connection.name}" is read-only. Turn read-only off in the connection's settings to import into it.`,
+      );
+    }
 
     const fileName = fileUri.path.split('/').pop() ?? 'file';
-    const prodPrefix = connection.environment === 'prod' ? 'PRODUCTION: ' : '';
-    const choice = await vscode.window.showWarningMessage(
-      `${prodPrefix}Run ${statementCount} statement${statementCount === 1 ? '' : 's'} from "${fileName}" against "${connection.name}"? This may modify data and cannot be undone.`,
-      { modal: true },
-      'Run',
-    );
-    if (choice !== 'Run') {
+    const total = count(statements.length, 'statement');
+    const warning = 'This may change or delete existing data.';
+    const confirmed =
+      connection.environment === 'prod'
+        ? await confirmOnProduction({
+            title: `Run ${total} from "${fileName}" on PRODUCTION "${connection.name}"?`,
+            action: 'Run on Production',
+            details: [warning],
+          })
+        : (await vscode.window.showWarningMessage(
+            `Run ${total} from "${fileName}" on "${connection.name}"?`,
+            { modal: true, detail: warning },
+            'Run',
+          )) === 'Run';
+    if (!confirmed) {
       return;
     }
 
     const client = await this.clientManager.getClient(connectionId);
-    const results = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Importing ${fileName} into "${connection.name}"…` },
-      () => client.executeRaw(sql),
-    );
-
-    const affected = results.reduce((total, result) => total + (result.affectedRows ?? 0), 0);
-    this.postEvent(
+    const outcome = await vscode.window.withProgress(
       {
-        kind: 'info',
-        message: `Import finished: ${results.length} statement${results.length === 1 ? '' : 's'}, ${affected} row${affected === 1 ? '' : 's'} affected.`,
+        location: vscode.ProgressLocation.Notification,
+        title: `Importing ${fileName} into "${connection.name}"`,
+        cancellable: true,
       },
-      requestId,
+      async (progress, token) => {
+        const session = await client.openSession();
+        const cancelling = token.onCancellationRequested(() => void session.cancel());
+        let reported = 0;
+        try {
+          return await importScript(session, statements, {
+            isCancelled: () => token.isCancellationRequested,
+            onProgress: (completed) => {
+              const percent = Math.floor((completed / statements.length) * 100);
+              if (percent > reported) {
+                progress.report({ increment: percent - reported, message: `${completed.toLocaleString()} of ${total}` });
+                reported = percent;
+              }
+            },
+          });
+        } finally {
+          cancelling.dispose();
+          await session.dispose();
+        }
+      },
     );
 
-    // New tables/data may exist now.
-    await Promise.all([this.postState(requestId), this.tablePanels.refreshConnection(connectionId)]);
+    const { error } = outcome;
+    const message = describeImport(outcome, statements.length);
+    if (error && !error.cancelled) {
+      this.postEvent({ kind: 'error', message }, requestId);
+      void vscode.window.showErrorMessage(
+        `Importing ${fileName} failed at line ${lineAt(script, error.statement.start)}: ${error.message}. ${message}`,
+      );
+    } else {
+      this.postEvent({ kind: 'info', message }, requestId);
+    }
+
+    // New tables/data may exist now, even after a failure.
+    this.consoles.databaseChanged(connectionId, true);
   }
 
   private async exportDatabase(connectionId: string, requestId?: string): Promise<void> {
@@ -479,7 +564,7 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
     }
 
     const client = await this.clientManager.getClient(connectionId);
-    const outcome = await promptAndExportDatabase(client, connection.name);
+    const outcome = await promptAndExportDatabase(client, connection.name, defaultSchemaOf(connection));
     if (outcome) {
       this.postEvent({ kind: 'info', message: outcome }, requestId);
     }
@@ -508,10 +593,26 @@ export class ExplorerViewProvider implements vscode.WebviewViewProvider, vscode.
       requestId,
     });
   }
+}
 
-  private assertNever(_message: never): never {
-    throw new Error('Unhandled explorer webview request.');
+function describeImport(outcome: ImportOutcome, total: number): string {
+  if (!outcome.error) {
+    const unfinished = outcome.unfinishedTransaction
+      ? ' The script left a transaction open; that part was rolled back.'
+      : '';
+    return `Import finished: ${count(outcome.completed, 'statement')}, ${count(outcome.affectedRows, 'row')} affected.${unfinished}`;
   }
+  const how = outcome.error.cancelled ? 'Import cancelled' : 'Import stopped';
+  if (outcome.rolledBack) {
+    return `${how}. Nothing was changed.`;
+  }
+  return `${how} after ${outcome.completed.toLocaleString()} of ${count(total, 'statement')}. What ran before that was kept${
+    outcome.unfinishedTransaction ? ', except the transaction it was in' : ''
+  }.`;
+}
+
+function count(amount: number, noun: string): string {
+  return `${amount.toLocaleString()} ${noun}${amount === 1 ? '' : 's'}`;
 }
 
 function normalizeConnectionInput(input: ConnectionInput, mode: 'add' | 'edit'): ConnectionInput {

@@ -2,32 +2,55 @@ import { TabulatorFull as Tabulator } from 'tabulator-tables';
 import '@vscode/codicons/dist/codicon.css';
 import 'tabulator-tables/dist/css/tabulator.min.css';
 import './tabulator-vscode.css';
-import { getVsCodeApi } from './vscodeApi.js';
-import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsing.js';
+import { createPreviewDialog } from './previewDialog.js';
+import {
+  applyEnvironment,
+  cellEditor,
+  connectToHost,
+  copyText,
+  createStatusBar,
+  createValueViewer,
+  displayText,
+  escapeHtml,
+  renderValue,
+} from './shared.js';
+import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from './valueParsing';
 
 (() => {
-  const vscode = getVsCodeApi();
-
   const state = {
-    activeTable: null,
-    pendingEdits: new Map(),
-    ddl: {
-      title: '',
-      text: '',
-      objectType: 'table',
-    },
-    tabulator: null,
+    /** What the grid shows, as the host last sent it. */
+    active: null,
+    /** View settings last asked for; ahead of `active` while loading. */
+    requested: null,
+    /**
+     * Staged edits by row id. They belong to rows, not to grid positions, so
+     * they survive paging, sorting, and refreshing.
+     */
+    edits: new Map(),
+    undo: [],
+    redo: [],
+    /** An edit is being typed; background updates wait until it is done. */
+    editingCell: false,
+    deferred: null,
+    /** Updates sent to the host and not answered yet. */
+    submitting: false,
+    /** Row ids sent for deletion. */
+    deleting: new Set(),
+    ddl: { title: '', text: '' },
+    grid: null,
+    /** Tabulator builds asynchronously and cannot be talked to before that. */
+    gridReady: false,
     gridSignature: null,
+    /** Header elements by column name, updated in place when the sort changes. */
+    titles: new Map(),
   };
-
-  let requestCounter = 0;
 
   const app = document.getElementById('app');
   app.innerHTML = `
     <div class="root" id="panelRoot">
       <div class="toolbar">
         <div class="toolbarTitle">
-          <h1><span id="tableTitle">Loading table...</span> <span id="envBadge" class="envBadge" hidden></span></h1>
+          <h1><span id="tableTitle">Loading table…</span> <span id="envBadge" class="envBadge" hidden></span></h1>
           <div id="tableMeta" class="muted">Waiting for database rows.</div>
         </div>
         <div class="inlineButtons">
@@ -53,7 +76,7 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
 
             <div class="findBox">
               <i class="codicon codicon-search" aria-hidden="true"></i>
-              <input id="findInPage" placeholder="Find in page" />
+              <input id="findInPage" placeholder="Find in page" aria-label="Find in page" />
             </div>
 
             <span class="spacer"></span>
@@ -67,7 +90,7 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
             </select>
             <button id="btnPrevPage" class="iconBtn" title="Previous page" aria-label="Previous page"><i class="codicon codicon-chevron-left" aria-hidden="true"></i></button>
             <button id="btnNextPage" class="iconBtn" title="Next page" aria-label="Next page"><i class="codicon codicon-chevron-right" aria-hidden="true"></i></button>
-            <span id="pageInfo" class="muted"></span>
+            <span id="pageInfo" class="muted" aria-live="polite"></span>
           </div>
 
           <div id="filterBar" class="filterBar" hidden>
@@ -103,10 +126,10 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
 
           <div id="editBar" class="editBar" hidden>
             <i class="codicon codicon-edit" aria-hidden="true"></i>
-            <span id="editInfo">0 pending changes</span>
+            <span id="editInfo"></span>
             <span class="spacer"></span>
             <button id="btnCancelEdits" class="secondary">Revert</button>
-            <button id="btnApplyEdits">Submit</button>
+            <button id="btnApplyEdits">Review and submit</button>
           </div>
         </div>
 
@@ -126,200 +149,88 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
         <pre id="ddlOutput" class="ddl"></pre>
       </section>
 
-      <div id="statusBar" class="status"></div>
+      <div id="statusBar" class="status" role="status"></div>
     </div>
 
-    <div id="rowModal" class="modal" hidden>
-      <div class="modalContent">
-        <div class="panelHeader">
-          <h2>Add row</h2>
-          <button id="btnCloseRowModal" class="secondary">Close</button>
-        </div>
-        <form id="rowForm"></form>
+    <dialog id="rowDialog" class="modalDialog" aria-labelledby="rowDialogTitle">
+      <form id="rowForm" class="dialogBody">
+        <h1 id="rowDialogTitle">Add row</h1>
+        <p>Leave a field blank to use its default. Type NULL for no value, or '' for empty text.</p>
+        <div id="rowFields" class="fieldStack"></div>
+        <div id="rowError" class="status error" role="alert"></div>
         <div class="actions">
-          <button id="btnSubmitRow" type="button">Insert row</button>
+          <button type="button" id="btnCloseRowDialog" class="secondary">Cancel</button>
+          <button id="btnSubmitRow">Insert row</button>
         </div>
-      </div>
-    </div>
-
-    <div id="valueModal" class="modal" hidden>
-      <div class="modalContent">
-        <div class="panelHeader">
-          <h2 id="valueModalTitle">Value</h2>
-          <div class="inlineButtons">
-            <button id="btnCopyValue" class="secondary">Copy</button>
-            <button id="btnCloseValueModal" class="secondary">Close</button>
-          </div>
-        </div>
-        <pre id="valueModalBody" class="ddl"></pre>
-      </div>
-    </div>
+      </form>
+    </dialog>
   `;
 
-  const elements = {
-    panelRoot: document.getElementById('panelRoot'),
-    tableTitle: document.getElementById('tableTitle'),
-    envBadge: document.getElementById('envBadge'),
-    tableMeta: document.getElementById('tableMeta'),
-    btnRefreshTable: document.getElementById('btnRefreshTable'),
-    tableWarning: document.getElementById('tableWarning'),
-    tableControls: document.getElementById('tableControls'),
-    tableGridWrap: document.getElementById('tableGridWrap'),
-    btnViewDdl: document.getElementById('btnViewDdl'),
-    pageSize: document.getElementById('pageSize'),
-    btnPrevPage: document.getElementById('btnPrevPage'),
-    btnNextPage: document.getElementById('btnNextPage'),
-    pageInfo: document.getElementById('pageInfo'),
-    btnShowAllCols: document.getElementById('btnShowAllCols'),
-    filterColumn: document.getElementById('filterColumn'),
-    filterOperator: document.getElementById('filterOperator'),
-    filterValue: document.getElementById('filterValue'),
-    whereInput: document.getElementById('whereInput'),
-    btnAddFilter: document.getElementById('btnAddFilter'),
-    btnApplyFilter: document.getElementById('btnApplyFilter'),
-    btnClearFilter: document.getElementById('btnClearFilter'),
-    btnExportTable: document.getElementById('btnExportTable'),
-    btnAddRow: document.getElementById('btnAddRow'),
-    btnDuplicateRow: document.getElementById('btnDuplicateRow'),
-    btnDeleteRows: document.getElementById('btnDeleteRows'),
-    editInfo: document.getElementById('editInfo'),
-    btnApplyEdits: document.getElementById('btnApplyEdits'),
-    btnCancelEdits: document.getElementById('btnCancelEdits'),
-    ddlTitle: document.getElementById('ddlTitle'),
-    ddlOutput: document.getElementById('ddlOutput'),
-    btnCopyDdl: document.getElementById('btnCopyDdl'),
-    btnOpenDdl: document.getElementById('btnOpenDdl'),
-    statusBar: document.getElementById('statusBar'),
-    rowModal: document.getElementById('rowModal'),
-    rowForm: document.getElementById('rowForm'),
-    btnCloseRowModal: document.getElementById('btnCloseRowModal'),
-    btnSubmitRow: document.getElementById('btnSubmitRow'),
-    findInPage: document.getElementById('findInPage'),
-    aggregateStrip: document.getElementById('aggregateStrip'),
-    valueModal: document.getElementById('valueModal'),
-    valueModalTitle: document.getElementById('valueModalTitle'),
-    valueModalBody: document.getElementById('valueModalBody'),
-    btnCopyValue: document.getElementById('btnCopyValue'),
-    btnCloseValueModal: document.getElementById('btnCloseValueModal'),
-    btnToggleFilter: document.getElementById('btnToggleFilter'),
-    filterChips: document.getElementById('filterChips'),
-    filterBar: document.getElementById('filterBar'),
-    editBar: document.getElementById('editBar'),
-    ddlSection: document.getElementById('ddlSection'),
-    btnCloseDdl: document.getElementById('btnCloseDdl'),
-  };
+  const elements = Object.fromEntries(
+    [...app.querySelectorAll('[id]')].map((element) => [element.id, element]),
+  );
+  const showStatus = createStatusBar(elements.statusBar);
+  const confirmPreview = createPreviewDialog();
+  const viewValue = createValueViewer(showStatus);
+  const sendRequest = connectToHost(handleEvent);
 
-  elements.btnRefreshTable.addEventListener('click', () => sendRequest('refreshTable'));
-  elements.btnPrevPage.addEventListener('click', () => changePage(-1));
-  elements.btnNextPage.addEventListener('click', () => changePage(1));
+  elements.btnRefreshTable.addEventListener('click', () => {
+    startLoading();
+    sendRequest('refreshTable');
+  });
+  elements.btnPrevPage.addEventListener('click', () => query({ page: Math.max(0, state.requested.page - 1) }));
+  elements.btnNextPage.addEventListener('click', () => query({ page: state.requested.page + 1 }));
+  elements.pageSize.addEventListener('change', () => query({ pageSize: Number(elements.pageSize.value), page: 0 }));
   elements.btnShowAllCols.addEventListener('click', () => {
-    if (state.tabulator) {
-      for (const column of state.tabulator.getColumns()) {
-        column.show();
-      }
-    }
+    state.grid?.getColumns().forEach((column) => column.show());
   });
   elements.btnToggleFilter.addEventListener('click', () => {
     const show = elements.filterBar.hidden;
     elements.filterBar.hidden = !show;
     elements.btnToggleFilter.setAttribute('aria-pressed', String(show));
   });
-  elements.btnExportTable.addEventListener('click', () => {
-    if (!state.activeTable) {
-      return;
-    }
-    sendRequest('exportTable', { selection: getSelectedOriginalRows() });
+  elements.btnExportTable.addEventListener('click', () => sendRequest('exportTable', { selection: selectedRows() }));
+
+  elements.btnAddFilter.addEventListener('click', () => addFilterFromInputs());
+  onEnter(elements.filterValue, () => addFilterFromInputs());
+  elements.btnApplyFilter.addEventListener('click', () => applyRawWhere());
+  onEnter(elements.whereInput, () => applyRawWhere());
+  elements.btnClearFilter.addEventListener('click', () => {
+    elements.filterValue.value = '';
+    elements.whereInput.value = '';
+    query({ filters: undefined, where: undefined, page: 0 });
+  });
+
+  elements.btnApplyEdits.addEventListener('click', () => {
+    setSubmitting(true);
+    sendRequest('previewUpdates', { payload: updatePayload() });
+  });
+  elements.btnCancelEdits.addEventListener('click', () => {
+    clearEdits();
+    redraw();
+  });
+
+  elements.btnAddRow.addEventListener('click', () => openRowDialog());
+  elements.btnCloseRowDialog.addEventListener('click', () => elements.rowDialog.close());
+  elements.rowForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submitRow();
+  });
+  elements.btnDuplicateRow.addEventListener('click', () => sendRequest('duplicateRow', { row: selectedRows()[0] }));
+  elements.btnDeleteRows.addEventListener('click', () => deleteSelectedRows());
+  elements.findInPage.addEventListener('input', () => applyFind());
+
+  elements.btnViewDdl.addEventListener('click', () => {
+    elements.ddlSection.hidden = false;
+    sendRequest('viewDdl');
   });
   elements.btnCloseDdl.addEventListener('click', () => {
     elements.ddlSection.hidden = true;
   });
-  elements.pageSize.addEventListener('change', () => {
-    if (!state.activeTable) {
-      return;
-    }
-
-    state.activeTable.pageSize = Number(elements.pageSize.value);
-    state.activeTable.page = 0;
-    queryActiveTable();
-  });
-
-  elements.btnAddFilter.addEventListener('click', () => addFilterFromInputs());
-  elements.filterValue.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      addFilterFromInputs();
-    }
-  });
-
-  elements.btnApplyFilter.addEventListener('click', () => applyRawWhere());
-  elements.whereInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      applyRawWhere();
-    }
-  });
-
-  elements.btnClearFilter.addEventListener('click', () => clearAllFilters());
-
-  elements.btnApplyEdits.addEventListener('click', () => applyPendingEdits());
-  elements.btnCancelEdits.addEventListener('click', () => cancelEdits());
-
-  elements.btnAddRow.addEventListener('click', () => openAddRowModal());
-  elements.btnCloseRowModal.addEventListener('click', () => closeAddRowModal());
-  elements.btnSubmitRow.addEventListener('click', () => submitAddRow());
-  elements.btnDuplicateRow.addEventListener('click', () => duplicateSelectedRow());
-  elements.btnDeleteRows.addEventListener('click', () => deleteSelectedRows());
-  elements.findInPage.addEventListener('input', () => applyFindFilter());
-  elements.btnCloseValueModal.addEventListener('click', () => {
-    elements.valueModal.hidden = true;
-  });
-  elements.btnCopyValue.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(elements.valueModalBody.textContent || '');
-      showStatus('Value copied to clipboard.');
-    } catch (error) {
-      showStatus('Copy failed.', true);
-      console.error(error);
-    }
-  });
-
-  elements.btnViewDdl.addEventListener('click', () => {
-    if (!state.activeTable) {
-      return;
-    }
-
-    elements.ddlSection.hidden = false;
-    sendRequest('viewDdl');
-  });
-
-  elements.btnCopyDdl.addEventListener('click', async () => {
-    if (!state.ddl.text) {
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(state.ddl.text);
-      showStatus('DDL copied to clipboard.');
-    } catch (error) {
-      showStatus('Copy failed. Use Open In Editor and copy from there.', true);
-      console.error(error);
-    }
-  });
-
-  elements.btnOpenDdl.addEventListener('click', () => {
-    if (!state.ddl.text) {
-      return;
-    }
-
-    sendRequest('openDdlInEditor', {
-      title: state.ddl.title,
-      ddl: state.ddl.text,
-    });
-  });
-
-  window.addEventListener('message', (event) => {
-    handleEvent(event.data);
-  });
+  elements.btnCopyDdl.addEventListener('click', () => copyText(state.ddl.text, showStatus));
+  elements.btnOpenDdl.addEventListener('click', () =>
+    sendRequest('openDdlInEditor', { title: state.ddl.title, ddl: state.ddl.text }),
+  );
 
   // Undo/redo over staged (not yet submitted) cell edits. Text inputs keep
   // their native undo — the shortcut only acts when focus is on the grid/page.
@@ -327,70 +238,64 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
     if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'z') {
       return;
     }
-    const target = event.target;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-    ) {
+    if (event.target.closest?.('input, textarea, dialog')) {
       return;
     }
     event.preventDefault();
     if (event.shiftKey) {
-      redoEdit();
+      replay(state.redo, state.undo, 'after');
     } else {
-      undoEdit();
+      replay(state.undo, state.redo, 'before');
     }
   });
 
   sendRequest('ready');
 
+  // --- messages ------------------------------------------------------------
+
   function handleEvent(message) {
     switch (message.kind) {
       case 'tableData':
-        state.activeTable = {
-          connectionId: message.connectionId,
-          schema: message.info.schema,
-          table: message.info.name,
-          objectType: message.info.objectType,
-          page: message.page,
-          pageSize: message.pageSize,
-          sort: message.sort,
-          filters: message.filters,
-          where: message.where,
-          info: message.info,
-          rows: message.rows,
-          totalCount: message.totalCount,
-        };
-        elements.pageSize.value = String(message.pageSize);
-        elements.whereInput.value = message.where || '';
-        state.pendingEdits.clear();
-        clearEditHistory();
-        applyEnvironment(message.environment);
-        renderMeta();
-        renderGrid();
-        populateFilterColumns();
-        renderFilterChips();
+        if (message.background && state.editingCell) {
+          state.deferred = message;
+        } else {
+          showTable(message);
+        }
         break;
 
-      case 'ddl':
-        state.ddl = {
-          title: `${message.schema}.${message.objectName}`,
-          text: message.ddl,
-          objectType: message.objectType,
-        };
-        renderDdl();
+      case 'tableCount':
+        if (state.deferred) {
+          state.deferred.totalCount = message.totalCount ?? null;
+        } else if (state.active) {
+          state.active.totalCount = message.totalCount ?? null;
+          renderPaging();
+        }
+        break;
+
+      case 'updatePreview':
+        void confirmUpdates(message.statements);
         break;
 
       case 'mutationApplied':
+        mutationApplied(message);
+        break;
+
+      case 'operationCancelled':
+        state.deleting.clear();
+        elements.btnSubmitRow.disabled = false;
+        break;
+
+      case 'ddl':
+        state.ddl = { title: `${message.schema}.${message.objectName}`, text: message.ddl };
+        renderDdl();
+        break;
+
       case 'info':
         showStatus(message.message);
         break;
 
       case 'error':
-        showStatus(message.message, true);
-        if (message.details) {
-          console.error(message.details);
-        }
+        failed(message);
         break;
 
       default:
@@ -398,11 +303,100 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
     }
   }
 
-  function sendRequest(kind, payload = {}) {
-    requestCounter += 1;
-    const requestId = `r${Date.now()}_${requestCounter}`;
-    vscode.postMessage({ kind, requestId, ...payload });
+  function showTable(message) {
+    state.deferred = null;
+    state.active = {
+      info: message.info,
+      relations: message.relations,
+      rows: message.rows,
+      environment: message.environment,
+      page: message.page,
+      pageSize: message.pageSize,
+      totalCount: message.totalCount,
+      sort: message.sort,
+      filters: message.filters,
+      where: message.where,
+    };
+    if (!message.background) {
+      const { page, pageSize, sort, filters, where } = state.active;
+      state.requested = { page, pageSize, sort, filters, where };
+      elements.whereInput.value = where || '';
+      stopLoading();
+    }
+    elements.pageSize.value = String(message.pageSize);
+    applyEnvironment(elements.panelRoot, elements.envBadge, message.environment);
+    dropSettledEdits();
+    renderMeta();
+    renderGrid();
+    populateFilterColumns();
+    renderFilterChips();
   }
+
+  function mutationApplied({ mutation, message }) {
+    if (mutation === 'update') {
+      setSubmitting(false);
+      clearEdits();
+    } else if (mutation === 'delete') {
+      state.deleting.forEach((id) => state.edits.delete(id));
+      const gone = ({ id }) => !state.deleting.has(id);
+      state.undo = state.undo.filter(gone);
+      state.redo = state.redo.filter(gone);
+      state.deleting.clear();
+    } else if (mutation === 'insert') {
+      elements.rowDialog.close();
+    }
+    renderEditBar();
+    showStatus(message);
+  }
+
+  function failed(message) {
+    stopLoading();
+    setSubmitting(false);
+    state.deleting.clear();
+    elements.btnSubmitRow.disabled = false;
+    if (state.active) {
+      // The view stays where it was, so the next click must start from there.
+      const { page, pageSize, sort, filters, where } = state.active;
+      state.requested = { page, pageSize, sort, filters, where };
+      elements.pageSize.value = String(pageSize);
+    }
+    if (elements.rowDialog.open) {
+      elements.rowError.textContent = message.message;
+    } else {
+      showStatus(message.message, true);
+    }
+    if (message.details) {
+      console.error(message.details);
+    }
+  }
+
+  function query(changes) {
+    if (!state.active) {
+      return;
+    }
+    state.requested = { ...state.requested, ...changes };
+    startLoading();
+    sendRequest('queryTableRows', state.requested);
+  }
+
+  let loadingTimeout;
+
+  function startLoading() {
+    window.clearTimeout(loadingTimeout);
+    // Most pages arrive at once; only a wait worth mentioning is mentioned.
+    loadingTimeout = window.setTimeout(() => showStatus('Loading…'), 400);
+    elements.tableGridWrap.setAttribute('aria-busy', 'true');
+  }
+
+  function stopLoading() {
+    window.clearTimeout(loadingTimeout);
+    elements.tableGridWrap.removeAttribute('aria-busy');
+    if (elements.statusBar.textContent === 'Loading…') {
+      showStatus('');
+    }
+  }
+
+  // --- filters -------------------------------------------------------------
 
   const OP_LABELS = {
     eq: '=',
@@ -417,334 +411,349 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
     isNull: 'is null',
     isNotNull: 'is not null',
   };
+  const TEXT_OPERATORS = ['contains', 'startsWith', 'endsWith'];
+  const NULL_OPERATORS = ['isNull', 'isNotNull'];
 
   function populateFilterColumns() {
     const previous = elements.filterColumn.value;
-    elements.filterColumn.innerHTML = '';
-    if (!state.activeTable) {
-      return;
-    }
-
-    for (const column of state.activeTable.info.columns) {
-      const option = document.createElement('option');
-      option.value = column.name;
-      option.textContent = column.name;
-      elements.filterColumn.appendChild(option);
-    }
-
-    const names = state.activeTable.info.columns.map((column) => column.name);
+    const names = state.active.info.columns.map((column) => column.name);
+    elements.filterColumn.replaceChildren(...names.map((name) => new Option(name, name)));
     elements.filterColumn.value = names.includes(previous) ? previous : names[0] || '';
   }
 
   function addFilterFromInputs() {
-    if (!state.activeTable) {
-      return;
-    }
-
-    const column = elements.filterColumn.value;
+    const column = state.active?.info.columns.find(({ name }) => name === elements.filterColumn.value);
     if (!column) {
       return;
     }
-
     const operator = elements.filterOperator.value;
-    const filter = { column, operator };
-
-    if (operator !== 'isNull' && operator !== 'isNotNull') {
-      if (!elements.filterValue.value.trim()) {
+    const filter = { column: column.name, operator };
+    if (!NULL_OPERATORS.includes(operator)) {
+      const text = elements.filterValue.value;
+      if (!text.trim()) {
         showStatus('Enter a value for the filter.', true);
         return;
       }
-      filter.value = parseInputToScalar(elements.filterValue.value, getColumnByName(column));
+      filter.value = TEXT_OPERATORS.includes(operator) ? text : parseInputToScalar(text, column);
+      filter.binary = column.isBinary && !TEXT_OPERATORS.includes(operator);
+      if (filter.value === null) {
+        showStatus('Use "is null" to find rows without a value.', true);
+        return;
+      }
     }
-
     elements.filterValue.value = '';
-    appendFilter(filter);
+    addFilter(filter);
   }
 
-  function appendFilter(filter) {
-    const filters = Array.isArray(state.activeTable.filters) ? state.activeTable.filters.slice() : [];
-    const duplicate = filters.some(
+  function addFilter(filter) {
+    const filters = state.requested.filters ?? [];
+    const known = filters.some(
       (existing) =>
         existing.column === filter.column &&
         existing.operator === filter.operator &&
-        String(existing.value ?? '') === String(filter.value ?? ''),
+        scalarEquals(existing.value, filter.value),
     );
-    if (!duplicate) {
-      filters.push(filter);
-    }
-
-    state.activeTable.filters = filters;
-    state.activeTable.page = 0;
-    queryActiveTable();
-  }
-
-  function removeFilterAt(index) {
-    const filters = (state.activeTable.filters || []).slice();
-    filters.splice(index, 1);
-    state.activeTable.filters = filters.length ? filters : undefined;
-    state.activeTable.page = 0;
-    queryActiveTable();
+    query({ filters: known ? filters : [...filters, filter], page: 0 });
   }
 
   function applyRawWhere() {
-    if (!state.activeTable) {
-      return;
-    }
-
-    state.activeTable.where = elements.whereInput.value.trim() || undefined;
-    state.activeTable.page = 0;
-    queryActiveTable();
-  }
-
-  function clearAllFilters() {
-    if (!state.activeTable) {
-      return;
-    }
-    state.activeTable.filters = undefined;
-    state.activeTable.where = undefined;
-    elements.filterValue.value = '';
-    elements.whereInput.value = '';
-    state.activeTable.page = 0;
-    queryActiveTable();
+    query({ where: elements.whereInput.value.trim() || undefined, page: 0 });
   }
 
   function renderFilterChips() {
-    elements.filterChips.innerHTML = '';
-    const active = state.activeTable;
-    if (!active) {
-      return;
-    }
-
-    (active.filters || []).forEach((filter, index) => {
-      const opText = OP_LABELS[filter.operator] || filter.operator;
-      const valueText =
-        filter.operator === 'isNull' || filter.operator === 'isNotNull' ? '' : ` ${filter.value ?? ''}`;
-      appendChip(`${filter.column} ${opText}${valueText}`, 'Remove this filter', () => removeFilterAt(index));
-    });
-
-    if (active.where) {
-      appendChip(`WHERE ${active.where}`, 'Remove the raw WHERE', () => {
-        active.where = undefined;
-        elements.whereInput.value = '';
-        active.page = 0;
-        queryActiveTable();
+    const { filters = [], where } = state.active;
+    const chips = filters.map((filter, index) => {
+      const value = NULL_OPERATORS.includes(filter.operator) ? '' : ` ${displayText(filter.value)}`;
+      return filterChip(`${filter.column} ${OP_LABELS[filter.operator] ?? filter.operator}${value}`, () => {
+        const rest = filters.filter((_, position) => position !== index);
+        query({ filters: rest.length ? rest : undefined, page: 0 });
       });
+    });
+    if (where) {
+      chips.push(filterChip(`WHERE ${where}`, () => query({ where: undefined, page: 0 })));
     }
+    elements.filterChips.replaceChildren(...chips);
   }
 
-  function appendChip(text, title, onRemove) {
+  function filterChip(text, onRemove) {
     const chip = document.createElement('button');
     chip.className = 'filterChip';
-    chip.title = title;
+    chip.title = 'Remove this filter';
     chip.textContent = `${text}  ✕`;
     chip.addEventListener('click', onRemove);
-    elements.filterChips.appendChild(chip);
+    return chip;
   }
 
-  function renderMeta() {
-    if (!state.activeTable) {
-      elements.tableTitle.textContent = 'Loading table…';
-      elements.tableMeta.textContent = 'Waiting for database rows.';
-      elements.tableControls.hidden = true;
-      elements.btnViewDdl.disabled = true;
-      elements.btnExportTable.disabled = true;
-      elements.tableWarning.hidden = true;
-      elements.pageInfo.textContent = '';
-      return;
-    }
+  // --- header, paging, buttons ---------------------------------------------
 
-    const active = state.activeTable;
-    elements.tableTitle.textContent = `${active.info.schema}.${active.info.name}`;
+  function renderMeta() {
+    const { info } = state.active;
+    elements.tableTitle.textContent = `${info.schema}.${info.name}`;
+    elements.tableMeta.textContent = `${info.objectType.toUpperCase()} • ${info.columns.length} columns`;
     elements.tableControls.hidden = false;
     elements.btnViewDdl.disabled = false;
     elements.btnExportTable.disabled = false;
+    elements.btnAddRow.disabled = info.readOnly;
+    elements.tableWarning.hidden = !info.readOnly;
+    elements.tableWarning.textContent = info.readOnly ? info.readOnlyReason || 'Read-only object.' : '';
+    renderPaging();
+    renderEditBar();
+    updateSelection();
+  }
 
-    const start = active.page * active.pageSize + 1;
-    const end = active.page * active.pageSize + active.rows.length;
-    const total = active.totalCount !== undefined ? active.totalCount : '?';
-    elements.pageInfo.textContent = active.rows.length
-      ? `Rows ${start}-${end} of ${total}`
-      : `No rows. Total ${total}`;
-    elements.tableMeta.textContent = `${active.info.objectType.toUpperCase()} • ${active.info.columns.length} columns`;
+  function renderPaging() {
+    const { page, pageSize, rows, totalCount } = state.active;
+    const known = typeof totalCount === 'number';
+    // Undefined while the host is still counting, null when it gave up.
+    const total = known ? totalCount.toLocaleString() : totalCount === null ? 'many' : '…';
+    const first = page * pageSize + 1;
+    elements.pageInfo.textContent = rows.length
+      ? `Rows ${first.toLocaleString()}–${(first + rows.length - 1).toLocaleString()} of ${total}`
+      : 'No rows';
+    elements.btnPrevPage.disabled = page <= 0;
+    elements.btnNextPage.disabled = known ? (page + 1) * pageSize >= totalCount : rows.length < pageSize;
+  }
 
-    elements.btnPrevPage.disabled = active.page <= 0;
-    elements.btnNextPage.disabled =
-      typeof active.totalCount === 'number'
-        ? (active.page + 1) * active.pageSize >= active.totalCount
-        : active.rows.length < active.pageSize;
+  function updateSelection() {
+    const selected = selectedRows();
+    const { readOnly } = state.active.info;
+    elements.btnDeleteRows.disabled = readOnly || !selected.some((row) => row.key);
+    elements.btnDuplicateRow.disabled = readOnly || selected.length !== 1;
+    renderAggregates(selected);
+  }
 
-    if (active.info.readOnly) {
-      elements.tableWarning.hidden = false;
-      elements.tableWarning.textContent = active.info.readOnlyReason || 'Read-only object.';
-    } else {
-      elements.tableWarning.hidden = true;
-      elements.tableWarning.textContent = '';
+  function renderAggregates(selected) {
+    const { info, relations, rows } = state.active;
+    const scope = selected.length ? `${selected.length} selected` : `${rows.length} loaded`;
+    const parts = [`Rows: ${scope}`];
+    for (const column of info.columns) {
+      // Adding up ids says nothing.
+      const isId = column.isPrimaryKey || column.isAutoIncrement || referencesOf(column.name, relations).length > 0;
+      if (isId || !isNumericColumn(column)) {
+        continue;
+      }
+      const numbers = (selected.length ? selected : rows)
+        .map((row) => currentValue(row, column.name))
+        .filter((value) => value !== null && value !== '' && Number.isFinite(Number(value)))
+        .map(Number);
+      if (numbers.length === 0) {
+        continue;
+      }
+      const sum = numbers.reduce((total, value) => total + value, 0);
+      const format = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
+      parts.push(
+        `${column.name}: sum ${format(sum)} · avg ${format(sum / numbers.length)} · min ${format(
+          Math.min(...numbers),
+        )} · max ${format(Math.max(...numbers))}`,
+      );
     }
-
-    elements.btnAddRow.disabled = active.info.readOnly;
-    updateEditInfo();
-    updateSelectionButtons();
+    elements.aggregateStrip.replaceChildren(
+      ...parts.map((text) => Object.assign(document.createElement('span'), { textContent: text })),
+    );
   }
 
-  function gridSignature(active) {
-    // Everything the column definitions (and their closures) are derived from.
-    // Sort is included because the header titles render sort arrows.
-    return JSON.stringify([
-      active.info.schema,
-      active.info.name,
-      active.info.readOnly,
-      active.info.writableKey.columns,
-      active.info.columns.map((column) => [
-        column.name,
-        column.dataType,
-        column.isPrimaryKey,
-        column.isUniqueKey,
-        column.isAutoIncrement,
-      ]),
-      active.sort ?? [],
-    ]);
-  }
+  // --- grid ----------------------------------------------------------------
 
   function renderGrid() {
-    const active = state.activeTable;
-    if (!active) {
-      return;
-    }
-
-    const signature = gridSignature(active);
-    if (state.tabulator && state.gridSignature === signature) {
-      // Same columns and sort: swap the data in place so column widths, order,
-      // visibility, and scroll position survive paging, refreshes, and edits.
-      state.tabulator
-        .replaceData(buildData(active))
-        .then(() => {
-          updateSelectionButtons();
-          updateAggregateStrip();
-          applyFindFilter();
-        })
-        .catch((error) => console.error(error));
+    const { info, relations } = state.active;
+    const signature = JSON.stringify([info, relations]);
+    if (state.grid && state.gridSignature === signature) {
+      // Same table: swap the rows in place, so column widths, order,
+      // visibility, and scroll position survive paging and refreshing.
+      renderTitles();
+      redraw();
       return;
     }
 
     state.gridSignature = signature;
-
-    if (state.tabulator) {
-      try {
-        state.tabulator.destroy();
-      } catch (error) {
-        console.error(error);
-      }
-      state.tabulator = null;
-    }
-
-    const table = new Tabulator(elements.tableGridWrap, {
-      data: buildData(active),
-      columns: buildColumns(active),
-      index: '_dbx_i',
+    state.gridReady = false;
+    state.titles.clear();
+    state.grid?.destroy();
+    const { rows } = state.active;
+    const grid = new Tabulator(elements.tableGridWrap, {
+      data: gridData(),
+      columns: gridColumns(),
+      index: '_i',
+      // Fields are positional, never paths; column names may contain dots.
+      nestedFieldSeparator: false,
       layout: 'fitDataStretch',
       height: '100%',
       movableColumns: true,
-      selectableRows: active.info.readOnly ? false : true,
+      selectableRows: true,
       placeholder: 'No rows.',
       reactiveData: false,
       rowHeight: 28,
       columnDefaults: { resizable: true, headerSort: false },
     });
-
-    table.on('tableBuilt', () => {
-      updateSelectionButtons();
-      updateAggregateStrip();
-      applyFindFilter();
+    grid.on('tableBuilt', () => {
+      state.gridReady = true;
+      if (state.active.rows !== rows) {
+        redraw();
+      }
+      applyFind();
+      updateSelection();
     });
-    table.on('rowSelectionChanged', () => {
-      updateSelectionButtons();
-      updateAggregateStrip();
+    grid.on('rowSelectionChanged', () => {
+      if (state.grid === grid) {
+        updateSelection();
+      }
     });
-
-    state.tabulator = table;
+    grid.on('cellEditing', () => {
+      state.editingCell = true;
+    });
+    for (const event of ['cellEdited', 'cellEditCancelled']) {
+      grid.on(event, () => editingEnded());
+    }
+    state.grid = grid;
   }
 
-  function buildData(active) {
-    return active.rows.map((row, index) => {
-      const item = { _dbx_i: index };
-      for (const column of active.info.columns) {
-        item[column.name] = row.values[column.name];
-      }
+  /** Put the current rows and staged edits into the grid as it is. */
+  function redraw() {
+    const { grid } = state;
+    if (!state.gridReady) {
+      return;
+    }
+    const selected = new Set(grid.getSelectedData().map((item) => item._id));
+    grid
+      .replaceData(gridData())
+      .then(() => {
+        // The same rows stay selected, wherever they are now.
+        const again = grid.getRows().filter((row) => row.getData()._id && selected.has(row.getData()._id));
+        if (again.length > 0) {
+          grid.selectRow(again);
+        }
+        applyFind();
+        updateSelection();
+      })
+      .catch((error) => console.error(error));
+  }
+
+  function editingEnded() {
+    state.editingCell = false;
+    if (state.deferred) {
+      const message = state.deferred;
+      // Not from inside the grid's own event: it is still using the row.
+      window.setTimeout(() => {
+        if (state.deferred === message && !state.editingCell) {
+          showTable(message);
+        }
+      });
+    }
+  }
+
+  function gridData() {
+    const { rows, info } = state.active;
+    return rows.map((row, index) => {
+      const item = { _i: index, _id: rowId(row.key) };
+      info.columns.forEach((column, position) => {
+        item[`c${position}`] = currentValue(row, column.name);
+      });
       return item;
     });
   }
 
-  function buildColumns(active) {
-    const columns = [];
-
-    if (!active.info.readOnly) {
-      columns.push({
-        formatter: 'rowSelection',
-        titleFormatter: 'rowSelection',
-        titleFormatterParams: { rowRange: 'active' },
-        hozAlign: 'center',
-        headerHozAlign: 'center',
-        headerSort: false,
-        width: 34,
-        minWidth: 34,
-        frozen: true,
-        resizable: false,
-        cssClass: 'dbx-select-col',
-      });
-    }
-
-    for (const column of active.info.columns) {
-      columns.push({
-        title: column.name,
-        field: column.name,
-        headerSort: false,
-        minWidth: 80,
-        hozAlign: columnIsNumeric(column) ? 'right' : 'left',
-        headerTooltip: columnTooltip(column),
-        titleFormatter: () => titleHtml(column, active),
-        formatter: nullableFormatter,
-        editor: 'input',
-        editable: (cell) => {
-          if (!cellEditable(active, column)) {
-            return false;
-          }
-          const row = originalRow(cell);
-          return Boolean(row && row.key);
-        },
-        cellEdited: (cell) => handleCellEdited(active, column, cell),
-        headerClick: (event) => toggleSort(column.name, event.shiftKey),
-        headerMenu: buildHeaderMenu(),
-        // Function form: the menu is rebuilt per right-click so per-cell items
-        // (Set NULL) can check the actual row/column.
-        contextMenu: (event, cell) => buildCellMenu(active, column, cell),
-      });
-    }
-
-    return columns;
+  function gridColumns() {
+    const { info, relations } = state.active;
+    const selection = {
+      formatter: 'rowSelection',
+      titleFormatter: 'rowSelection',
+      titleFormatterParams: { rowRange: 'active' },
+      hozAlign: 'center',
+      headerHozAlign: 'center',
+      headerSort: false,
+      width: 34,
+      minWidth: 34,
+      frozen: true,
+      resizable: false,
+      cssClass: 'dbx-select-col',
+    };
+    return [
+      selection,
+      ...info.columns.map((column, position) => {
+        const editable = !info.readOnly && isEditable(column);
+        return {
+          title: column.name,
+          field: `c${position}`,
+          minWidth: 80,
+          hozAlign: isNumericColumn(column) ? 'right' : 'left',
+          headerTooltip: escapeHtml(describeColumn(column, relations)),
+          titleFormatter: () => {
+            const title = document.createElement('span');
+            state.titles.set(column.name, title);
+            renderTitle(title, column);
+            return title;
+          },
+          formatter: (cell) => renderCell(cell, column),
+          editor: editable ? cellEditor(column) : undefined,
+          editable: (cell) => editable && !state.submitting && Boolean(rowOf(cell)?.key),
+          cellEdited: (cell) => cellEdited(cell, column),
+          headerClick: (event) => toggleSort(column.name, event.shiftKey),
+          headerMenu: () => headerMenu(),
+          contextMenu: (event, cell) => cellMenu(cell, column),
+        };
+      }),
+    ];
   }
 
-  function titleHtml(column, active) {
-    const sort = Array.isArray(active.sort) ? active.sort : [];
-    const index = sort.findIndex((spec) => spec.column === column.name);
+  function isEditable(column) {
+    // Key columns address the row, so changing one is a delete and an insert.
+    return (
+      column.isEditable &&
+      !column.isGenerated &&
+      !column.isAutoIncrement &&
+      !state.active.info.writableKey.columns.includes(column.name)
+    );
+  }
+
+  function renderTitles() {
+    for (const column of state.active.info.columns) {
+      const title = state.titles.get(column.name);
+      if (title) {
+        renderTitle(title, column);
+      }
+    }
+  }
+
+  function renderTitle(title, column) {
+    const { sort = [], relations } = state.active;
+    const name = document.createElement('span');
+    name.className = 'dbx-col-name';
+    name.textContent = column.name;
+    title.replaceChildren(name);
+
     const flags = [];
     if (column.isPrimaryKey) {
       flags.push('PK');
     } else if (column.isUniqueKey) {
       flags.push('UQ');
     }
-    const flagHtml = flags.length ? ` <span class="dbx-col-flag">${flags.join(' ')}</span>` : '';
-    let arrowHtml = '';
-    if (index !== -1) {
-      const arrow = sort[index].direction === 'asc' ? '▲' : '▼';
-      const order = sort.length > 1 ? `<span class="dbx-sort-order">${index + 1}</span>` : '';
-      arrowHtml = ` <span class="dbx-sort">${arrow}${order}</span>`;
+    if (referencesOf(column.name, relations).length > 0) {
+      flags.push('FK');
     }
-    return `<span class="dbx-col-name">${escapeHtml(column.name)}</span>${flagHtml}${arrowHtml}`;
+    for (const text of flags) {
+      const flag = document.createElement('span');
+      flag.className = 'dbx-col-flag';
+      flag.textContent = text;
+      title.append(' ', flag);
+    }
+
+    const index = sort.findIndex((spec) => spec.column === column.name);
+    if (index !== -1) {
+      const arrow = document.createElement('span');
+      arrow.className = 'dbx-sort';
+      arrow.textContent = sort[index].direction === 'asc' ? '▲' : '▼';
+      if (sort.length > 1) {
+        const order = document.createElement('span');
+        order.className = 'dbx-sort-order';
+        order.textContent = String(index + 1);
+        arrow.append(order);
+      }
+      title.append(' ', arrow);
+    }
   }
 
-  function columnTooltip(column) {
-    const parts = [column.dataType || 'unknown'];
-    parts.push(column.nullable ? 'NULL' : 'NOT NULL');
+  function describeColumn(column, relations) {
+    const parts = [column.dataType || 'any type', column.nullable ? 'NULL' : 'NOT NULL'];
     if (column.isPrimaryKey) {
       parts.push('primary key');
     } else if (column.isUniqueKey) {
@@ -753,576 +762,436 @@ import { expandNowKeyword, parseInputToScalar, scalarEquals } from './valueParsi
     if (column.isAutoIncrement) {
       parts.push('auto-increment');
     }
+    if (column.isGenerated) {
+      parts.push('generated');
+    }
+    if (column.defaultValue !== undefined) {
+      parts.push(`default ${column.defaultValue}`);
+    }
+    for (const link of referencesOf(column.name, relations)) {
+      parts.push(`references ${link.table}`);
+    }
     return `${column.name} — ${parts.join(' · ')}`;
   }
 
-  function nullableFormatter(cell) {
-    const value = cell.getValue();
-    if (value === null || value === undefined) {
-      return '<span class="dbx-null">NULL</span>';
-    }
-    return escapeHtml(String(value));
+  /** Show whether a cell is edited, and whether someone else edited it too. */
+  function markCell(cell, row, column) {
+    const element = cell.getElement();
+    const conflict = hasConflict(row, column.name);
+    element.classList.toggle('dbx-cell-edited', isEdited(row, column.name));
+    element.classList.toggle('dbx-cell-conflict', conflict);
+    element.title = conflict
+      ? `Changed in the database since you edited it. It is now: ${displayText(row.values[column.name]) || 'NULL'}`
+      : '';
   }
 
-  function buildHeaderMenu() {
+  function renderCell(cell, column) {
+    const row = rowOf(cell);
+    if (row) {
+      markCell(cell, row, column);
+    }
+
+    const value = renderValue(cell.getValue());
+    const [link] = row ? referencesOf(column.name, state.active.relations) : [];
+    if (!link || cell.getValue() === null) {
+      return value;
+    }
+    const wrap = document.createElement('span');
+    wrap.className = 'dbx-fk';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'dbx-fk-link';
+    button.tabIndex = -1;
+    button.title = `Open in ${link.table}`;
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = '<i class="codicon codicon-link-external" aria-hidden="true"></i>';
+    // The cell would take these as the start of an edit or a selection.
+    button.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openReference(row, link);
+    });
+    wrap.append(value, button);
+    return wrap;
+  }
+
+  function toggleSort(column, additive) {
+    const current = state.requested.sort ?? [];
+    const index = current.findIndex((spec) => spec.column === column);
+    // Ascending, then descending, then not at all.
+    const next =
+      index === -1
+        ? { column, direction: 'asc' }
+        : current[index].direction === 'asc'
+          ? { column, direction: 'desc' }
+          : undefined;
+    let sort;
+    if (!additive) {
+      sort = current.length > 1 ? [{ column, direction: 'asc' }] : [next];
+    } else if (index === -1) {
+      sort = [...current, next];
+    } else {
+      sort = current.map((spec, position) => (position === index ? next : spec));
+    }
+    sort = sort.filter(Boolean);
+    query({ sort: sort.length ? sort : undefined, page: 0 });
+  }
+
+  function applyFind() {
+    const { grid } = state;
+    if (!state.gridReady) {
+      return;
+    }
+    const term = elements.findInPage.value.trim().toLowerCase();
+    if (!term) {
+      grid.clearFilter(true);
+      return;
+    }
+    grid.setFilter((item) =>
+      Object.entries(item).some(
+        ([field, value]) => field.startsWith('c') && displayText(value).toLowerCase().includes(term),
+      ),
+    );
+    // A row nobody can see must not be deleted along with the visible ones.
+    const visible = new Set(grid.getRows('active').map((row) => row.getIndex()));
+    const hidden = grid.getSelectedRows().filter((row) => !visible.has(row.getIndex()));
+    if (hidden.length > 0) {
+      grid.deselectRow(hidden);
+    }
+  }
+
+  // --- menus and relations -------------------------------------------------
+
+  function headerMenu() {
     return [
-      {
-        label: 'Hide column',
-        action: (event, column) => column.hide(),
-      },
+      { label: 'Hide column', action: (event, column) => column.hide() },
       {
         label: 'Freeze / unfreeze column',
         action: (event, column) => {
-          try {
-            const definition = column.getDefinition();
-            column.updateDefinition(Object.assign({}, definition, { frozen: !definition.frozen }));
-          } catch (error) {
-            showStatus('Column freezing is not available for this column.', true);
-            console.error(error);
-          }
+          const definition = column.getDefinition();
+          column
+            .updateDefinition({ ...definition, frozen: !definition.frozen })
+            .catch(() => showStatus('This column cannot be frozen.', true));
         },
       },
     ];
   }
 
-  function cellEditable(active, column) {
-    if (active.info.readOnly) {
-      return false;
-    }
-    if (column.isAutoIncrement) {
-      return false;
-    }
-    if (active.info.writableKey.columns.includes(column.name)) {
-      return false;
-    }
-    return true;
-  }
-
-  function originalRow(cell) {
-    if (!state.activeTable) {
-      return undefined;
-    }
-    const data = cell.getRow().getData();
-    return state.activeTable.rows[data._dbx_i];
-  }
-
-  // Stacks of {rowIndex, field, before, after} describing staged cell edits.
-  // `applying` suppresses re-recording while undo/redo replays a value, and
-  // `pendingBefore` carries the pre-now() value across the setValue re-entry
-  // so the whole expansion undoes as one step.
-  const editHistory = { undo: [], redo: [], applying: false, pendingBefore: undefined };
-
-  function clearEditHistory() {
-    editHistory.undo.length = 0;
-    editHistory.redo.length = 0;
-    editHistory.applying = false;
-    editHistory.pendingBefore = undefined;
-  }
-
-  function undoEdit() {
-    const entry = editHistory.undo.pop();
-    if (!entry || !applyHistoryValue(entry.rowIndex, entry.field, entry.before)) {
-      return;
-    }
-    editHistory.redo.push(entry);
-  }
-
-  function redoEdit() {
-    const entry = editHistory.redo.pop();
-    if (!entry || !applyHistoryValue(entry.rowIndex, entry.field, entry.after)) {
-      return;
-    }
-    editHistory.undo.push(entry);
-  }
-
-  function applyHistoryValue(rowIndex, field, value) {
-    if (!state.tabulator) {
-      return false;
-    }
-    const gridRow = state.tabulator.getRow(rowIndex);
-    if (!gridRow) {
-      return false;
-    }
-
-    // setValue fires cellEdited, which re-stages the pending edit and updates
-    // the highlight — everything except recording a new history entry.
-    editHistory.applying = true;
-    try {
-      gridRow.getCell(field).setValue(value);
-    } finally {
-      editHistory.applying = false;
-    }
-    return true;
-  }
-
-  function handleCellEdited(active, column, cell) {
-    const row = originalRow(cell);
-    if (!row) {
-      return;
-    }
-
-    onCellEdit(row, column, cell.getValue());
-
-    // Keyword inputs (now()) parse to a different value than what was typed;
-    // show the expanded value in the grid. Guarded so the setValue-triggered
-    // re-entry parses to itself and stops.
-    const expanded = expandNowKeyword(String(cell.getValue() ?? '').trim(), column);
-    if (expanded !== undefined && expanded !== cell.getValue()) {
-      editHistory.pendingBefore = cell.getOldValue();
-      cell.setValue(expanded);
-      return;
-    }
-
-    if (!editHistory.applying) {
-      editHistory.undo.push({
-        rowIndex: cell.getData()._dbx_i,
-        field: column.name,
-        before: editHistory.pendingBefore !== undefined ? editHistory.pendingBefore : cell.getOldValue(),
-        after: cell.getValue(),
-      });
-      // A fresh edit invalidates the redo branch.
-      editHistory.redo.length = 0;
-    }
-    editHistory.pendingBefore = undefined;
-
-    const key = rowKeyString(row.key);
-    const edit = key ? state.pendingEdits.get(key) : undefined;
-    const changed = Boolean(edit && Object.prototype.hasOwnProperty.call(edit.changes, column.name));
-    cell.getElement().classList.toggle('dbx-cell-edited', changed);
-
-    updateEditInfo();
-  }
-
-  function onCellEdit(row, column, rawInput) {
-    if (!row.key || !column) {
-      return;
-    }
-
-    const parsed = parseInputToScalar(rawInput, column);
-    const original = row.values[column.name];
-    const key = rowKeyString(row.key);
-
-    if (!key) {
-      return;
-    }
-
-    const areEqual = scalarEquals(parsed, original);
-    const existing = state.pendingEdits.get(key) || { key: row.key, changes: {} };
-
-    if (areEqual) {
-      delete existing.changes[column.name];
-    } else {
-      existing.changes[column.name] = parsed;
-    }
-
-    if (Object.keys(existing.changes).length === 0) {
-      state.pendingEdits.delete(key);
-    } else {
-      state.pendingEdits.set(key, existing);
-    }
-  }
-
-  function updateEditInfo() {
-    const count = state.pendingEdits.size;
-    const readOnly = !state.activeTable || state.activeTable.info.readOnly;
-    elements.editInfo.textContent = `${count} pending change${count === 1 ? '' : 's'}`;
-    elements.editBar.hidden = readOnly || count === 0;
-  }
-
-  function updateSelectionButtons() {
-    const active = state.activeTable;
-    const readOnly = !active || active.info.readOnly;
-    const selected = getSelectedOriginalRows();
-    elements.btnDeleteRows.disabled = readOnly || selected.length === 0;
-    elements.btnDuplicateRow.disabled = readOnly || selected.length !== 1;
-  }
-
-  function getSelectedOriginalRows() {
-    if (!state.tabulator || !state.activeTable) {
-      return [];
-    }
-    try {
-      return state.tabulator
-        .getSelectedData()
-        .map((data) => state.activeTable.rows[data._dbx_i])
-        .filter(Boolean);
-    } catch (error) {
-      return [];
-    }
-  }
-
-  function buildCellMenu(active, column, cell) {
+  function cellMenu(cell, column) {
+    const row = rowOf(cell);
+    const value = cell.getValue();
     const menu = [
-      { label: 'View value', action: (event, menuCell) => openValueViewer(menuCell) },
-      { label: 'Copy value', action: (event, menuCell) => copyCellValue(menuCell) },
-      { label: 'Filter by this value', action: (event, menuCell) => filterByCell(menuCell) },
+      { label: 'View value', action: () => viewValue(column.name, value) },
+      { label: 'Copy value', action: () => copyText(displayText(value), showStatus) },
+      {
+        label: 'Filter by this value',
+        // Adds to the active filters, so repeating it drills down.
+        action: () =>
+          addFilter(
+            value === null
+              ? { column: column.name, operator: 'isNull' }
+              : { column: column.name, operator: 'eq', value, binary: isBytes(row, column) },
+          ),
+      },
     ];
-
-    // Set NULL goes through the same pending-edits flow as typing NULL: the
-    // setValue triggers cellEdited, which stages the change for Submit.
-    const row = originalRow(cell);
-    if (column.nullable && cellEditable(active, column) && row && row.key) {
-      menu.push({
-        label: 'Set NULL',
-        action: (event, menuCell) => menuCell.setValue(null),
-        disabled: cell.getValue() === null || cell.getValue() === undefined,
-      });
+    if (!row) {
+      return menu;
     }
 
+    if (row.key && !state.active.info.readOnly && isEditable(column) && !state.submitting) {
+      menu.push({ separator: true });
+      if (column.nullable) {
+        menu.push({ label: 'Set NULL', disabled: value === null, action: () => cell.setValue(null) });
+      }
+      if (isTextColumn(column)) {
+        menu.push({ label: 'Set empty text', disabled: value === '', action: () => cell.setValue('') });
+      }
+      if (isEdited(row, column.name)) {
+        menu.push({ label: 'Revert this cell', action: () => revertCell(row, column.name) });
+      }
+      if (hasConflict(row, column.name)) {
+        menu.push({
+          label: 'Overwrite the new value with mine',
+          action: () => {
+            editOf(row).original[column.name] = row.values[column.name];
+            redraw();
+          },
+        });
+      }
+    }
+
+    const { references, referencedBy } = state.active.relations;
+    const links = [
+      ...references.map((link) => ({
+        label: escapeHtml(`Open ${link.table} (${link.columns.map(({ local }) => local).join(', ')})`),
+        disabled: !canFollow(row, link),
+        action: () => openReference(row, link),
+      })),
+      ...referencedBy.map((link) => ({
+        label: escapeHtml(`Find in ${link.table} (${link.columns.map(({ foreign }) => foreign).join(', ')})`),
+        disabled: !canFollow(row, link),
+        action: () => openReference(row, link),
+      })),
+    ];
+    if (links.length > 0) {
+      menu.push({ separator: true }, ...links);
+    }
     return menu;
   }
 
-  function openValueViewer(cell) {
-    elements.valueModalTitle.textContent = `Value · ${cell.getColumn().getField()}`;
-    elements.valueModalBody.textContent = formatValueForViewer(cell.getValue());
-    elements.valueModal.hidden = false;
+  function referencesOf(column, relations) {
+    return relations.references.filter((link) => link.columns.some(({ local }) => local === column));
   }
 
-  function formatValueForViewer(value) {
-    if (value === null || value === undefined) {
-      return 'NULL';
-    }
-    const str = String(value);
-    const trimmed = str.trim();
-    const looksJson =
-      (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'));
-    if (looksJson) {
-      try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-      } catch (error) {
-        return str;
-      }
-    }
-    return str;
+  function canFollow(row, link) {
+    return link.columns.every(({ local }) => (currentValue(row, local) ?? null) !== null);
   }
 
-  async function copyCellValue(cell) {
-    const value = cell.getValue();
-    try {
-      await navigator.clipboard.writeText(value === null || value === undefined ? '' : String(value));
-      showStatus('Cell value copied.');
-    } catch (error) {
-      showStatus('Copy failed.', true);
-      console.error(error);
-    }
-  }
-
-  function filterByCell(cell) {
-    if (!state.activeTable) {
-      return;
-    }
-    const columnName = cell.getColumn().getField();
-    const value = cell.getValue();
-    // Appends to the active filters so repeated right-clicks drill down.
-    appendFilter(
-      value === null || value === undefined
-        ? { column: columnName, operator: 'isNull' }
-        : { column: columnName, operator: 'eq', value },
-    );
-  }
-
-  function applyFindFilter() {
-    if (!state.tabulator) {
-      return;
-    }
-    const term = elements.findInPage.value.trim().toLowerCase();
-    if (!term) {
-      state.tabulator.clearFilter(true);
-      return;
-    }
-    state.tabulator.setFilter((data) => {
-      for (const key in data) {
-        if (key === '_dbx_i') {
-          continue;
-        }
-        const value = data[key];
-        if (value !== null && value !== undefined && String(value).toLowerCase().includes(term)) {
-          return true;
-        }
-      }
-      return false;
+  /** Open the other side of a foreign key, showing just the matching rows. */
+  function openReference(row, link) {
+    sendRequest('openRelated', {
+      schema: link.schema,
+      table: link.table,
+      filters: link.columns.map(({ local, foreign }) => ({
+        column: foreign,
+        operator: 'eq',
+        value: currentValue(row, local),
+        binary: row.binary?.includes(local) ?? false,
+      })),
     });
   }
 
-  function updateAggregateStrip() {
-    const active = state.activeTable;
-    if (!active) {
-      elements.aggregateStrip.textContent = '';
-      return;
-    }
+  // --- staged edits --------------------------------------------------------
 
-    const selected = getSelectedOriginalRows();
-    const rows = selected.length ? selected : active.rows;
-    const scope = selected.length ? `${selected.length} selected` : `${active.rows.length} loaded`;
-    const parts = [`Rows: ${scope}`];
-
-    for (const column of active.info.columns) {
-      if (!columnIsNumeric(column) || column.isPrimaryKey || column.isAutoIncrement) {
-        continue;
-      }
-      const numbers = rows
-        .map((row) => row.values[column.name])
-        .filter((value) => value !== null && value !== undefined && value !== '' && !Number.isNaN(Number(value)))
-        .map(Number);
-      if (numbers.length === 0) {
-        continue;
-      }
-      const sum = numbers.reduce((total, value) => total + value, 0);
-      const avg = sum / numbers.length;
-      parts.push(
-        `${column.name}: Σ ${formatAggregate(sum)} · x̄ ${formatAggregate(avg)} · ↓ ${formatAggregate(
-          Math.min(...numbers),
-        )} · ↑ ${formatAggregate(Math.max(...numbers))}`,
-      );
-    }
-
-    elements.aggregateStrip.textContent = parts.join('     ');
+  function rowOf(cell) {
+    return state.active?.rows[cell.getData()._i];
   }
 
-  function formatAggregate(value) {
-    return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  /** Identifies a row for as long as its key stays the same; '' without one. */
+  function rowId(key) {
+    return key ? JSON.stringify([key.kind, ...Object.entries(key.values)]) : '';
   }
 
-  function toggleSort(column, additive) {
-    if (!state.activeTable || !column) {
+  function editOf(row) {
+    return row.key ? state.edits.get(rowId(row.key)) : undefined;
+  }
+
+  function currentValue(row, column) {
+    const edit = editOf(row);
+    return edit && column in edit.changes ? edit.changes[column] : row.values[column];
+  }
+
+  /** What was on screen when the first of the staged edits was made. */
+  function originalValue(row, column) {
+    const edit = editOf(row);
+    return edit && column in edit.original ? edit.original[column] : row.values[column];
+  }
+
+  function isEdited(row, column) {
+    const edit = editOf(row);
+    return edit !== undefined && column in edit.changes;
+  }
+
+  /** The database changed a cell that has an edit staged against its old value. */
+  function hasConflict(row, column) {
+    return isEdited(row, column) && !scalarEquals(originalValue(row, column), row.values[column]);
+  }
+
+  function revertCell(row, column) {
+    const id = rowId(row.key);
+    const original = originalValue(row, column);
+    stage({ id, key: row.key, column, original }, original);
+    const other = (step) => step.id !== id || step.column !== column;
+    state.undo = state.undo.filter(other);
+    state.redo = state.redo.filter(other);
+    redraw();
+    renderEditBar();
+  }
+
+  function isBytes(row, column) {
+    return column.isBinary || (row?.binary?.includes(column.name) ?? false);
+  }
+
+  function cellEdited(cell, column) {
+    const row = rowOf(cell);
+    if (!row?.key) {
       return;
     }
+    const step = {
+      id: rowId(row.key),
+      key: row.key,
+      column: column.name,
+      original: originalValue(row, column.name),
+      binary: row.binary?.includes(column.name) ?? false,
+      before: currentValue(row, column.name),
+      after: cell.getValue(),
+    };
+    stage(step, step.after);
+    state.undo.push(step);
+    state.redo = [];
+    markCell(cell, row, column);
+    renderEditBar();
+  }
 
-    const current = Array.isArray(state.activeTable.sort) ? state.activeTable.sort.slice() : [];
-    const index = current.findIndex((spec) => spec.column === column);
-
-    let next;
-    if (additive) {
-      next = current;
-      if (index === -1) {
-        next.push({ column, direction: 'asc' });
-      } else if (next[index].direction === 'asc') {
-        next[index] = { column, direction: 'desc' };
-      } else {
-        next.splice(index, 1);
+  function stage({ id, key, column, original, binary }, value) {
+    const edit = state.edits.get(id) ?? { key, changes: {}, original: {}, binary: [] };
+    delete edit.changes[column];
+    delete edit.original[column];
+    edit.binary = edit.binary.filter((name) => name !== column);
+    if (!scalarEquals(value, original)) {
+      edit.changes[column] = value;
+      edit.original[column] = original;
+      if (binary) {
+        edit.binary.push(column);
       }
-    } else if (index === -1 || current.length !== 1) {
-      next = [{ column, direction: 'asc' }];
-    } else if (current[0].direction === 'asc') {
-      next = [{ column, direction: 'desc' }];
+    }
+    if (Object.keys(edit.changes).length > 0) {
+      state.edits.set(id, edit);
     } else {
-      next = [];
+      state.edits.delete(id);
     }
-
-    state.activeTable.sort = next.length ? next : undefined;
-    state.activeTable.page = 0;
-    queryActiveTable();
   }
 
-  function changePage(delta) {
-    if (!state.activeTable) {
-      return;
+  function replay(from, to, value) {
+    const step = state.submitting ? undefined : from.pop();
+    if (step) {
+      stage(step, step[value]);
+      to.push(step);
+      redraw();
+      renderEditBar();
     }
-
-    state.activeTable.page = Math.max(0, state.activeTable.page + delta);
-    queryActiveTable();
   }
 
-  function queryActiveTable() {
-    if (!state.activeTable) {
-      return;
-    }
-
-    sendRequest('queryTableRows', {
-      page: state.activeTable.page,
-      pageSize: state.activeTable.pageSize,
-      sort: state.activeTable.sort,
-      filters: state.activeTable.filters,
-      where: state.activeTable.where,
-    });
+  function clearEdits() {
+    state.edits.clear();
+    state.undo = [];
+    state.redo = [];
+    renderEditBar();
   }
 
-  function applyPendingEdits() {
-    if (!state.activeTable) {
-      return;
+  /** Forget edits the database already agrees with. */
+  function dropSettledEdits() {
+    for (const row of state.active.rows) {
+      const edit = editOf(row);
+      for (const [column, value] of Object.entries(edit?.changes ?? {})) {
+        if (scalarEquals(value, row.values[column])) {
+          stage({ id: rowId(row.key), key: row.key, column, original: value }, value);
+        }
+      }
     }
-
-    const updates = [...state.pendingEdits.values()].filter((item) => Object.keys(item.changes).length > 0);
-    if (updates.length === 0) {
-      showStatus('No pending changes.');
-      return;
-    }
-
-    sendRequest('updateRows', {
-      payload: {
-        schema: state.activeTable.schema,
-        table: state.activeTable.table,
-        updates,
-      },
-    });
   }
 
-  function cancelEdits() {
-    state.pendingEdits.clear();
-    clearEditHistory();
-    if (state.tabulator && state.activeTable) {
-      state.tabulator.setData(buildData(state.activeTable));
+  function renderEditBar() {
+    const cells = [...state.edits.values()].reduce((total, edit) => total + Object.keys(edit.changes).length, 0);
+    const here = new Set(state.active?.rows.map((row) => rowId(row.key)));
+    const elsewhere = [...state.edits.keys()].filter((id) => !here.has(id)).length;
+    const rows = state.edits.size;
+    elements.editBar.hidden = rows === 0;
+    elements.editInfo.textContent =
+      `${cells} change${cells === 1 ? '' : 's'} in ${rows} row${rows === 1 ? '' : 's'}` +
+      (elsewhere > 0 ? ` (${elsewhere} not shown on this page)` : '');
+    if (state.active) {
+      renderAggregates(selectedRows());
     }
-    updateEditInfo();
   }
 
-  function applyEnvironment(environment) {
-    if (environment) {
-      elements.panelRoot.dataset.env = environment;
-      elements.envBadge.hidden = false;
-      elements.envBadge.className = `envBadge env-${environment}`;
-      elements.envBadge.textContent = environment === 'prod' ? 'production' : environment;
+  function setSubmitting(submitting) {
+    state.submitting = submitting;
+    elements.btnApplyEdits.disabled = submitting;
+    elements.btnCancelEdits.disabled = submitting;
+  }
+
+  function updatePayload() {
+    const { info } = state.active;
+    return { schema: info.schema, table: info.name, updates: [...state.edits.values()] };
+  }
+
+  async function confirmUpdates(statements) {
+    const apply = await confirmPreview({ statements, environment: state.active.environment });
+    if (apply) {
+      sendRequest('updateRows', { payload: updatePayload() });
     } else {
-      delete elements.panelRoot.dataset.env;
-      elements.envBadge.hidden = true;
+      setSubmitting(false);
     }
+  }
+
+  // --- rows ----------------------------------------------------------------
+
+  function selectedRows() {
+    const selected = state.gridReady ? state.grid.getSelectedData() : [];
+    return selected.map((item) => state.active.rows[item._i]).filter(Boolean);
   }
 
   function deleteSelectedRows() {
-    const rows = getSelectedOriginalRows();
-    if (rows.length === 0) {
-      showStatus('Select at least one row to delete.', true);
-      return;
-    }
-
-    const keys = rows.filter((row) => row.key).map((row) => row.key);
-    if (keys.length === 0) {
-      showStatus('Selected rows do not have row keys.', true);
-      return;
-    }
-
-    // Confirmation happens host-side via a native modal — webview confirm() is
-    // blocked in the VS Code webview sandbox.
-    sendRequest('deleteRows', {
-      payload: {
-        schema: state.activeTable.schema,
-        table: state.activeTable.table,
-        keys,
-      },
-    });
+    const keys = selectedRows()
+      .map((row) => row.key)
+      .filter(Boolean);
+    const { info } = state.active;
+    state.deleting = new Set(keys.map(rowId));
+    // The host asks for confirmation; a webview cannot open a native dialog.
+    sendRequest('deleteRows', { payload: { schema: info.schema, table: info.name, keys } });
   }
 
-  function duplicateSelectedRow() {
-    const rows = getSelectedOriginalRows();
-    if (rows.length !== 1) {
-      showStatus('Select exactly one row to duplicate.', true);
-      return;
-    }
-
-    sendRequest('duplicateRow', {
-      row: rows[0],
-    });
+  function openRowDialog() {
+    const fields = state.active.info.columns
+      .filter((column) => column.isEditable && !column.isGenerated)
+      .map((column) => {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        input.dataset.column = column.name;
+        if (column.isAutoIncrement) {
+          input.placeholder = 'assigned automatically';
+          input.disabled = true;
+        } else if (column.defaultValue !== undefined) {
+          input.placeholder = `default: ${column.defaultValue}`;
+        } else {
+          input.placeholder = column.nullable ? 'NULL' : 'required';
+        }
+        const type = document.createElement('span');
+        type.className = 'muted';
+        type.textContent = column.dataType;
+        const caption = document.createElement('span');
+        caption.append(column.name, ' ', type);
+        label.append(caption, input);
+        return label;
+      });
+    elements.rowFields.replaceChildren(...fields);
+    elements.rowError.textContent = '';
+    elements.btnSubmitRow.disabled = false;
+    elements.rowDialog.showModal();
+    elements.rowFields.querySelector('input:enabled')?.focus();
   }
 
-  function openAddRowModal() {
-    if (!state.activeTable) {
-      return;
-    }
-
-    elements.rowForm.innerHTML = '';
-    const columns = state.activeTable.info.columns.filter((column) => !column.isAutoIncrement);
-
-    if (columns.length === 0) {
-      showStatus('No writable columns available for inserts.', true);
-      return;
-    }
-
-    for (const column of columns) {
-      const row = document.createElement('label');
-      row.className = 'rowModalField';
-      row.innerHTML = `${escapeHtml(column.name)}<input data-column="${escapeHtml(column.name)}" placeholder="${
-        column.nullable ? 'NULL' : ''
-      }" />`;
-      elements.rowForm.appendChild(row);
-    }
-
-    elements.rowModal.hidden = false;
-  }
-
-  function closeAddRowModal() {
-    elements.rowModal.hidden = true;
-  }
-
-  function submitAddRow() {
-    if (!state.activeTable) {
-      return;
-    }
-
+  function submitRow() {
+    const { info } = state.active;
     const values = {};
-
-    for (const input of elements.rowForm.querySelectorAll('input[data-column]')) {
-      const columnName = input.dataset.column;
-      const column = getColumnByName(columnName);
-      if (!column) {
-        continue;
-      }
-
-      const parsed = parseInputToScalar(input.value, column);
-      if (parsed === null && input.value === '' && column.nullable) {
-        values[columnName] = null;
-      } else if (input.value !== '') {
-        values[columnName] = parsed;
+    for (const input of elements.rowFields.querySelectorAll('input:enabled')) {
+      const column = info.columns.find(({ name }) => name === input.dataset.column);
+      if (input.value !== '') {
+        values[column.name] = input.value === "''" ? '' : parseInputToScalar(input.value, column);
       }
     }
-
-    sendRequest('insertRow', {
-      payload: {
-        schema: state.activeTable.schema,
-        table: state.activeTable.table,
-        values,
-      },
-    });
-
-    closeAddRowModal();
+    elements.rowError.textContent = '';
+    elements.btnSubmitRow.disabled = true;
+    sendRequest('insertRow', { payload: { schema: info.schema, table: info.name, values } });
   }
 
   function renderDdl() {
-    elements.ddlTitle.textContent = state.ddl.title ? `DDL · ${state.ddl.title}` : 'DDL';
-    elements.ddlOutput.textContent = state.ddl.text || 'Loading…';
-
-    const hasDdl = Boolean(state.ddl.text);
-    elements.btnCopyDdl.disabled = !hasDdl;
-    elements.btnOpenDdl.disabled = !hasDdl;
+    elements.ddlTitle.textContent = `DDL · ${state.ddl.title}`;
+    elements.ddlOutput.textContent = state.ddl.text;
+    elements.btnCopyDdl.disabled = !state.ddl.text;
+    elements.btnOpenDdl.disabled = !state.ddl.text;
   }
 
-  function rowKeyString(rowKey) {
-    if (!rowKey) {
-      return '';
-    }
-
-    return JSON.stringify(rowKey);
-  }
-
-  function getColumnByName(name) {
-    if (!state.activeTable) {
-      return undefined;
-    }
-
-    return state.activeTable.info.columns.find((column) => column.name === name);
-  }
-
-  function columnIsNumeric(column) {
-    const lowerType = (column && column.dataType ? column.dataType : '').toLowerCase();
-    return /(int|decimal|numeric|real|float|double|bigint)/.test(lowerType);
-  }
-
-  function showStatus(message, isError = false) {
-    elements.statusBar.textContent = message;
-    elements.statusBar.classList.toggle('error', isError);
-
-    window.clearTimeout(showStatus._timeout);
-    showStatus._timeout = window.setTimeout(() => {
-      elements.statusBar.textContent = '';
-      elements.statusBar.classList.remove('error');
-    }, 5000);
-  }
-
-  function escapeHtml(value) {
-    return value
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
+  function onEnter(input, action) {
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        action();
+      }
+    });
   }
 })();

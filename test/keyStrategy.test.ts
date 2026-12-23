@@ -11,7 +11,7 @@ describe('writable key strategy', () => {
           nullable: false,
         },
       ],
-      allowRowId: true,
+      rowIdColumn: 'rowid',
     });
 
     assert.equal(key.kind, 'primary');
@@ -27,7 +27,6 @@ describe('writable key strategy', () => {
           nullable: false,
         },
       ],
-      allowRowId: false,
     });
 
     assert.equal(key.kind, 'unique');
@@ -38,7 +37,7 @@ describe('writable key strategy', () => {
     const key = chooseWritableKey({
       primaryKeyColumns: [],
       uniqueIndexCandidates: [],
-      allowRowId: true,
+      rowIdColumn: 'rowid',
     });
 
     assert.equal(key.kind, 'rowid');
@@ -53,10 +52,21 @@ describe('writable key strategy', () => {
           nullable: true,
         },
       ],
-      allowRowId: false,
     });
 
     assert.equal(key.kind, 'none');
     assert.match(key.reason ?? '', /No primary key/);
+  });
+
+  it('skips unique indexes with an expression part', () => {
+    const key = chooseWritableKey({
+      primaryKeyColumns: [],
+      uniqueIndexCandidates: [
+        { columns: ['tenant_id', null], nullable: false },
+        { columns: ['slug'], nullable: false },
+      ],
+    });
+
+    assert.deepEqual(key, { kind: 'unique', columns: ['slug'] });
   });
 });

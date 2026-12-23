@@ -1,115 +1,119 @@
 import { strict as assert } from 'assert';
-import {
-  ExportTableData,
-  rawResultToExportData,
-  renderExport,
-  sqlInsertStatements,
-  sqlLiteral,
-} from '../src/export/extractors';
+import { ExportFormat, batchedInserts, renderExport, uniqueColumnNames } from '../src/export/extractors';
+import { describeActiveView } from '../src/export/tableSource';
+import { inDependencyOrder, withoutDefiner } from '../src/export/databaseDump';
+import { uniqueFileNames } from '../src/export/fileNames';
+import { RawValue } from '../src/types';
 
-const data: ExportTableData = {
-  schema: 'main',
-  table: 'users',
-  columns: ['id', 'name', 'notes', 'score'],
-  rows: [
-    [1, 'Ada Lovelace', 'said "hi", twice', 9.5],
-    [2, "O'Brien", null, null],
-  ],
-};
+const users = { name: 'users', columns: ['id', 'name', 'notes', 'score'] };
+const rows: RawValue[][] = [
+  [1, 'Ada Lovelace', 'said "hi", twice', 9.5],
+  [2, "O'Brien", null, null],
+];
+const render = (format: ExportFormat, data = rows) => renderExport(format, users, data, 'sqlite');
 
-describe('export extractors', () => {
+describe('export formats', () => {
   it('renders CSV with quoting for delimiters and quotes', () => {
-    const csv = renderExport('csv', data, 'sqlite');
-    const lines = csv.split('\n');
-
-    assert.equal(lines[0], 'id,name,notes,score');
-    assert.equal(lines[1], '1,Ada Lovelace,"said ""hi"", twice",9.5');
-    assert.equal(lines[2], "2,O'Brien,,");
+    assert.equal(
+      render('csv'),
+      'id,name,notes,score\n1,Ada Lovelace,"said ""hi"", twice",9.5\n2,O\'Brien,,\n',
+    );
   });
 
   it('renders TSV, only quoting values that need it', () => {
-    const tsv = renderExport('tsv', data, 'sqlite');
-    const lines = tsv.split('\n');
-
-    assert.equal(lines[0], 'id\tname\tnotes\tscore');
     // Commas are plain in TSV; embedded quotes still force quoting.
-    assert.equal(lines[1], '1\tAda Lovelace\t"said ""hi"", twice"\t9.5');
-    assert.equal(lines[2], "2\tO'Brien\t\t");
+    assert.equal(render('tsv').split('\n')[1], '1\tAda Lovelace\t"said ""hi"", twice"\t9.5');
   });
 
-  it('renders JSON with nulls preserved', () => {
-    const parsed = JSON.parse(renderExport('json', data, 'sqlite'));
-
-    assert.equal(parsed.length, 2);
+  it('renders JSON with nulls and big integers preserved', () => {
+    const parsed = JSON.parse(render('json', [...rows, [9007199254740993n, 'big', new Uint8Array([1]), 0]]));
     assert.deepEqual(parsed[1], { id: 2, name: "O'Brien", notes: null, score: null });
+    assert.deepEqual(parsed[2], { id: '9007199254740993', name: 'big', notes: '0x01', score: 0 });
+    assert.deepEqual(JSON.parse(render('json', [])), []);
   });
 
-  it('renders SQL INSERT statements with escaped literals', () => {
-    const statements = sqlInsertStatements(data, 'sqlite');
-
-    assert.equal(statements.length, 2);
+  it('renders SQL that is not tied to one schema', () => {
     assert.equal(
-      statements[0],
-      'INSERT INTO "main"."users" ("id", "name", "notes", "score") VALUES (1, \'Ada Lovelace\', \'said "hi", twice\', 9.5);',
+      render('sql', [rows[1]]),
+      'INSERT INTO "users" ("id", "name", "notes", "score") VALUES\n  (2, \'O\'\'Brien\', NULL, NULL);\n',
     );
-    assert.equal(
-      statements[1],
-      'INSERT INTO "main"."users" ("id", "name", "notes", "score") VALUES (2, \'O\'\'Brien\', NULL, NULL);',
-    );
-  });
-
-  it('emits the DDL before the INSERTs when present', () => {
-    const sql = renderExport(
-      'sql',
-      { ...data, rows: [data.rows[0]], ddl: 'CREATE TABLE "users" ("id" INTEGER);' },
-      'sqlite',
-    );
-    const lines = sql.split('\n');
-
-    assert.equal(lines[0], 'CREATE TABLE "users" ("id" INTEGER);');
-    assert.ok(lines[1].startsWith('INSERT INTO "main"."users"'));
-  });
-
-  it('uses an unqualified table name when the dataset has no schema', () => {
-    const statements = sqlInsertStatements(
-      { schema: '', table: 'query_result', columns: ['id'], rows: [[1]] },
-      'mysql',
-    );
-
-    assert.equal(statements[0], 'INSERT INTO `query_result` (`id`) VALUES (1);');
-  });
-
-  it('suffixes duplicate column names when adapting query results', () => {
-    const adapted = rawResultToExportData(
-      { columns: ['id', 'id', 'name', 'id'], rows: [[1, 2, 'a', 3]] },
-      'joined',
-    );
-
-    assert.deepEqual(adapted.columns, ['id', 'id_2', 'name', 'id_3']);
-    assert.equal(adapted.table, 'joined');
-    assert.equal(adapted.schema, '');
-
-    const parsed = JSON.parse(renderExport('json', adapted, 'sqlite'));
-    assert.deepEqual(parsed[0], { id: 1, id_2: 2, name: 'a', id_3: 3 });
-  });
-
-  it('escapes backslashes for MySQL literals only', () => {
-    assert.equal(sqlLiteral('a\\b', 'mysql'), "'a\\\\b'");
-    assert.equal(sqlLiteral('a\\b', 'sqlite'), "'a\\b'");
-    assert.equal(sqlLiteral(true, 'mysql'), '1');
-    assert.equal(sqlLiteral(null, 'mysql'), 'NULL');
   });
 
   it('renders a Markdown table with escaped pipes', () => {
-    const md = renderExport(
-      'markdown',
-      { ...data, rows: [[1, 'a|b', 'line1\nline2', null]] },
-      'sqlite',
+    assert.equal(
+      render('markdown', [[1, 'a|b', 'line1\nline2', null]]),
+      '| id | name | notes | score |\n| --- | --- | --- | --- |\n| 1 | a\\|b | line1 line2 |  |\n',
     );
-    const lines = md.split('\n');
+  });
 
-    assert.equal(lines[0], '| id | name | notes | score |');
-    assert.equal(lines[1], '| --- | --- | --- | --- |');
-    assert.equal(lines[2], '| 1 | a\\|b | line1 line2 |  |');
+  it('batches INSERTs without losing rows', async () => {
+    async function* many() {
+      for (let id = 0; id < 450; id += 1) {
+        yield [id];
+      }
+    }
+    const batches = [];
+    for await (const batch of batchedInserts({ name: 't', columns: ['id'] }, many(), 'mysql')) {
+      batches.push(batch);
+    }
+    assert.deepEqual(batches.map((batch) => batch.rows), [200, 200, 50]);
+    assert.match(batches[2].sql, /^INSERT INTO `t` \(`id`\) VALUES\n {2}\(400\),\n/);
+  });
+
+  it('keeps repeated column names apart', () => {
+    assert.deepEqual(uniqueColumnNames(['id', 'id', 'name', 'id']), ['id', 'id_2', 'name', 'id_3']);
+    assert.deepEqual(uniqueColumnNames(['id', 'id', 'id_2']), ['id', 'id_3', 'id_2']);
+  });
+
+  it('describes the active view for export prompts', () => {
+    const target = { schema: 's', table: 't', objectType: 'table' as const, page: 0, pageSize: 50 };
+    assert.equal(describeActiveView(target), undefined);
+    assert.equal(
+      describeActiveView({
+        ...target,
+        filters: [
+          { column: 'a', operator: 'eq', value: 1 },
+          { column: 'b', operator: 'isNull' },
+        ],
+        where: 'c = 2',
+        sort: [{ column: 'a', direction: 'asc' }],
+      }),
+      '2 filters · raw WHERE · sorted by a',
+    );
+  });
+});
+
+describe('export file names', () => {
+  it('keep names apart that only differ in letters some systems cannot tell apart', () => {
+    assert.deepEqual(uniqueFileNames(['db.顧客', 'db.注文', 'db.Users', 'db.users', 'a/b', 'a:b', '...']), [
+      'db.顧客',
+      'db.注文',
+      'db.Users',
+      'db.users (2)',
+      'a_b',
+      'a_b (2)',
+      'database',
+    ]);
+  });
+});
+
+describe('dump helpers', () => {
+  it('drops the DEFINER, and only that', () => {
+    assert.equal(
+      withoutDefiner('CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1'),
+      'CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1',
+    );
+    assert.equal(withoutDefiner("CREATE DEFINER='a b'@'10.%' TRIGGER t"), 'CREATE TRIGGER t');
+    const body = 'CREATE PROCEDURE p() BEGIN SELECT " DEFINER=`x`@`y`"; END';
+    assert.equal(withoutDefiner(body), body);
+  });
+
+  it('orders views after the views they read', () => {
+    const views = new Map([
+      ['a', 'CREATE VIEW `a` AS select * from `c`'],
+      ['b', 'CREATE VIEW `b` AS select 1'],
+      ['c', 'CREATE VIEW `c` AS select * from `b`'],
+    ]);
+    assert.deepEqual(inDependencyOrder(views).map(([name]) => name), ['b', 'c', 'a']);
   });
 });

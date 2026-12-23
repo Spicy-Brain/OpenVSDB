@@ -1,9 +1,10 @@
-import { FilterSpec, Scalar, SortSpec } from '../types';
+import { fromScalar } from '../db/valueCodec';
+import { FilterSpec, RawValue, SortSpec } from '../types';
 import { SqlDialect, quoteIdentifier } from './identifier';
 
 export interface ClauseBuildResult {
   sql: string;
-  params: Scalar[];
+  params: RawValue[];
 }
 
 function ensureAllowedColumn(column: string, allowedColumns: Set<string>): void {
@@ -20,20 +21,21 @@ function buildCondition(
 ): ClauseBuildResult {
   ensureAllowedColumn(filter.column, allowedColumns);
   const columnSql = quoteIdentifier(dialect, filter.column);
+  const value = fromScalar(filter.value ?? null, filter.binary ?? false);
 
   switch (filter.operator) {
     case 'eq':
-      return { sql: `${columnSql} = ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} = ?`, params: [value] };
     case 'neq':
-      return { sql: `${columnSql} <> ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} <> ?`, params: [value] };
     case 'gt':
-      return { sql: `${columnSql} > ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} > ?`, params: [value] };
     case 'gte':
-      return { sql: `${columnSql} >= ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} >= ?`, params: [value] };
     case 'lt':
-      return { sql: `${columnSql} < ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} < ?`, params: [value] };
     case 'lte':
-      return { sql: `${columnSql} <= ?`, params: [filter.value ?? null] };
+      return { sql: `${columnSql} <= ?`, params: [value] };
     case 'contains':
       return { sql: `${columnSql} LIKE ?`, params: [`%${String(filter.value ?? '')}%`] };
     case 'startsWith':
@@ -100,7 +102,8 @@ export function buildFilterClause(
   const parts = conditions.map((condition) => condition.sql);
   const raw = typeof options.where === 'string' ? options.where.trim() : '';
   if (raw) {
-    parts.push(`(${raw})`);
+    // On its own line, so a trailing `-- comment` cannot swallow the bracket.
+    parts.push(raw.includes('--') || raw.includes('#') ? `(${raw}\n)` : `(${raw})`);
   }
 
   if (parts.length === 0) {
