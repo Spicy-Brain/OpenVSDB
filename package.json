@@ -1,20 +1,48 @@
 {
   "name": "openvsdb",
-  "displayName": "OpenVSDB",
-  "description": "Browse and edit MySQL and SQLite databases from a VS Code sidebar tree and editor tabs.",
-  "version": "0.1.2",
-  "publisher": "local",
+  "displayName": "OpenVSDB - MySQL & SQLite Client",
+  "description": "Browse, edit and query MySQL and SQLite in VS Code. Review the SQL before it saves, keep production read-only, and open Laravel databases from .env.",
+  "version": "0.2.0",
+  "publisher": "Snitzle",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#1B1F1D",
+    "theme": "dark"
+  },
   "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Snitzle/OpenVSDB.git"
+    "url": "https://github.com/Spicy-Brain/OpenVSDB.git"
+  },
+  "homepage": "https://github.com/Spicy-Brain/OpenVSDB#readme",
+  "bugs": {
+    "url": "https://github.com/Spicy-Brain/OpenVSDB/issues"
   },
   "engines": {
     "vscode": "^1.103.0"
   },
   "categories": [
-    "Other"
+    "Data Science",
+    "Visualization"
   ],
+  "keywords": [
+    "mysql",
+    "sqlite",
+    "sql",
+    "database",
+    "database client",
+    "sql client",
+    "sql editor",
+    "query",
+    "table editor",
+    "db",
+    "laravel",
+    "sail",
+    "ssh",
+    "csv",
+    "export"
+  ],
+  "pricing": "Free",
   "activationEvents": [
     "onLanguage:sql"
   ],
@@ -25,7 +53,7 @@
         {
           "id": "dbExplorer",
           "title": "OpenVSDB",
-          "icon": "media/database.svg"
+          "icon": "media/activity-bar.svg"
         }
       ]
     },

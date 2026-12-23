@@ -1,5 +1,5 @@
-# Ship: dist/ (bundled extension + webview assets), media/main.css +
-# media/database.svg (loaded at runtime), and production node_modules
+# Ship: dist/ (bundled extension + webview assets), media/main.css and the
+# icons (loaded at runtime), and production node_modules
 # (mysql2/ssh2 stay external to the bundle).
 .vscode/**
 .vscode-test/**
@@ -9,11 +9,15 @@ src/**
 out/**
 test/**
 dev/**
+docs/**
 media/**
 !media/main.css
 !media/database.svg
+!media/activity-bar.svg
+!media/icon.png
 esbuild.js
 tsconfig.json
 ROADMAP.md
+CONTRIBUTING.md
 .gitignore
 **/*.map

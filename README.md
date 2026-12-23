@@ -1,83 +1,67 @@
 # OpenVSDB
 
-A free VS Code extension to browse and edit MySQL and SQLite databases from an Activity Bar sidebar tree and editor tabs.
+**Browse, edit and query MySQL and SQLite without leaving VS Code.** Every edit is shown as SQL before it is saved, and production is read-only until you say otherwise.
 
-## Features
+![A books table in OpenVSDB with three edited cells waiting for review](docs/images/hero.png)
 
-**Browse and edit**
+No account, no telemetry. Passwords stay in VS Code's secret storage.
 
-- Connection tree in the sidebar (connections, schemas, tables and views), with folders and environments (local, staging, production)
-- Table grids with paging, sorting, filters, and a raw `WHERE`
-- Insert, duplicate, edit, and delete rows. Changes are shown as SQL before they are written, and are saved all together or not at all
-- An edit is refused when someone else changed the same value in the meantime
-- Foreign keys are links: click a value to open the row it refers to, or a row's menu to open the rows that refer to it
-- DDL viewer, export (CSV, TSV, JSON, SQL, Markdown), whole-database dumps, and SQL import
+## Get started
 
-**Run SQL**
+1. Install OpenVSDB and click the database icon in the Activity Bar.
+2. Press **+** to add a MySQL server or a SQLite file. Laravel projects are found from their `.env`, so you can just press **Add**.
+3. Click a table to open it, or run **OpenVSDB: New Query** from the Command Palette.
 
-- Any `.sql` document can run on a connection. Choose it from the status bar or the line above the first statement, or start with **OpenVSDB: New Query**
-- `Ctrl+Enter` (`Cmd+Enter`) runs the statement at the cursor, `Ctrl+Shift+Enter` (`Cmd+Shift+Enter`) the whole document or the selection
-- Every document has its own database session, so `BEGIN`, `SET`, `USE`, and temporary tables work as expected. An open transaction shows in the status bar, and closing its document asks whether to commit
-- Running queries can be cancelled, and are stopped on the server too
-- Autocomplete for tables, columns, and aliases
-- Results of simple `SELECT`s are editable
-- Results stop at `openvsdb.query.rowLimit` rows (1000 by default); exports can still fetch everything
+## See the SQL before it runs
 
-**Stay safe**
+Change as many cells as you like, then review the exact statements. They are saved together or not at all, and an edit is refused if someone else changed the same value first.
 
-- Read-only connections: the database itself refuses changes. Production connections are read-only unless you turn that off
-- Production connections that can write ask before every change, starting on Cancel so that a stray Enter does nothing
-- Passwords live in VS Code's `SecretStorage`; SSH hosts have to be confirmed once and are refused when their key changes
-- With SSL, the certificate has to be valid and belong to the server. For the certificates MySQL generates for itself, turn "Check server name" off
+![The review dialog listing three UPDATE statements](docs/images/review-changes.png)
 
-**Laravel**
+## Hard to break production
 
-- Projects in the workspace with a MySQL or SQLite database in `.env` are offered as connections, Sail port mapping included
+Mark a connection as production and it turns red and read-only, enforced by the database itself. If you do allow changes, OpenVSDB asks before each one, starting on Cancel so a stray Enter does nothing.
 
-**Chat**
+![OpenVSDB asking before it runs an UPDATE on a production connection](docs/images/production.png)
 
-- `#dbSchemas`, `#dbTable`, and `#dbQuery` let chat agents look at a database. They can only read
+## Your `.sql` files are the query editor
 
-## Architecture (brief)
+Run one statement with `Ctrl+Enter` (`Cmd+Enter`), or the whole file with `Ctrl+Shift+Enter` (`Cmd+Shift+Enter`). Each file has its own session, so transactions and temporary tables work as you expect. Closing a file with an open transaction asks whether to commit.
 
-- `src/webview/` hosts the sidebar and the table tabs; the pages themselves are in `media/`. Messages between them are typed in `src/webview/protocol.ts`.
-- `src/console/` runs `.sql` documents. A `SqlConsole` ties one document to one connection, one session, and one results panel.
-- `src/db/` has one `DatabaseClient` per connection, for MySQL (`mysql2`) and SQLite. SQLite runs in a child process (`sqliteHost.ts`), because `node:sqlite` is synchronous and would freeze the extension host.
-- `src/sql/` holds the lexer, and what builds on it: statement splitting, read-only checks, completion, and the SQL for reading and changing rows. Nothing there depends on VS Code.
-- Connection settings are stored in `globalState` and follow Settings Sync. Passwords and SSH secrets are stored in `SecretStorage` only and stay on the machine.
+![Two queries in a SQL file with their results beside them](docs/images/sql.png)
 
-## SSH integration API
+Autocomplete knows your tables, columns and aliases.
 
-The extension exports a small versioned API for extensions running in the same
-VS Code extension host. `listSshEndpoints()` lists MySQL connections with enabled
-SSH tunnels; `getSshEndpoint(id)` resolves one by ID. The API contains connection
-metadata only and never exposes passwords or key passphrases. OpenTinker uses it
-to offer SSH runtimes while keeping its execution host and Laravel path separate
-from the database tunnel host.
+![Column suggestions for a table alias](docs/images/autocomplete.png)
 
-## Build and run
+## Everything else
 
-```bash
-npm install
-npm run build
-```
+- **Follow relationships.** Click a foreign key to open the row it points to, or list the rows that point back.
+- **Find rows.** Sort, filter, or write your own `WHERE`.
+- **Edit query results.** Results of simple `SELECT`s can be changed in place.
+- **Stop slow queries.** Cancelling stops them on the server too.
+- **Export and import.** CSV, TSV, JSON, SQL and Markdown, whole-database dumps, and SQL import.
+- **Stay organised.** Folders, plus local, staging and production labels.
+- **Use it with chat.** Agents can read your schema and data with `#dbSchemas`, `#dbTable` and `#dbQuery`. They cannot change anything.
 
-Then press `F5` in VS Code to launch the Extension Development Host.
+## Works with
 
-`npm run dev` serves the webviews in a browser with made-up data: `/dev/explorer.html`, `/dev/table.html`, and `/dev/query.html`. Add `?prod`, `?readonly`, or `?single` to see other states.
+| Database | Connect with |
+|---|---|
+| MySQL | Direct, SSL, SSH tunnel, Laravel `.env`, Laravel Sail |
+| SQLite | File, Laravel `.env` |
 
-## Requirements
+Needs VS Code 1.103 or newer. There is nothing else to install.
 
-VS Code 1.103 or newer. There are no native modules to build: SQLite comes with VS Code's own Node.js.
+## Good to know
 
-## Tests
+- Query results stop at 1,000 rows. Change this with the `openvsdb.query.rowLimit` setting; exports can still fetch everything.
+- SSH servers have to be confirmed once, and are refused if their key changes.
+- With SSL, the certificate has to be valid and belong to the server. If MySQL generated its own certificate, turn off **Check server name** in the connection.
+- Connections follow Settings Sync. Passwords and SSH secrets stay on the machine.
 
-```bash
-npm test
-```
+## Licence and support
 
-The tests run against real SQLite files. Point them at a scratch MySQL database to run the same tests there too. **They drop and recreate that database**, so never use one you need:
+Free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
 
-```bash
-OPENVSDB_TEST_MYSQL=mysql://root:secret@127.0.0.1:3306/scratch npm test
-```
+Found a bug or want a feature? [Open an issue](https://github.com/Spicy-Brain/OpenVSDB/issues). To work on OpenVSDB, see [CONTRIBUTING.md](CONTRIBUTING.md).
