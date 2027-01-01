@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { toScalar } from '../db/valueCodec';
 import { QueryPanelEvent, QueryPanelRequest, QueryResultView } from '../webview/protocol';
+import { RawValue } from '../types';
 import { toUserError } from '../userError';
 import { renderWebviewHtml } from '../webview/utils';
 import { ConsoleResult } from './consoleSession';
@@ -11,7 +12,7 @@ export class ResultsPanel implements vscode.Disposable {
   private readonly panel: vscode.WebviewPanel;
   private disposed = false;
   private ready = false;
-  /** Events posted before the webview can listen; only the newest of a kind. */
+  /** Messages for the user from before the webview can listen; only the newest of a kind. */
   private readonly waiting = new Map<string, QueryPanelEvent>();
 
   constructor(
@@ -37,13 +38,13 @@ export class ResultsPanel implements vscode.Disposable {
 
     const messages = this.panel.webview.onDidReceiveMessage(async (message: QueryPanelRequest) => {
       try {
+        this.ready ||= message.kind === 'ready';
+        await handle(message);
         if (message.kind === 'ready') {
-          this.ready = true;
           const events = [...this.waiting.values()];
           this.waiting.clear();
           events.forEach((event) => this.post(event));
         }
-        await handle(message);
       } catch (error) {
         const { message: text, details } = toUserError(error);
         this.post({ kind: 'error', message: text, details, requestId: message.requestId });
@@ -62,7 +63,10 @@ export class ResultsPanel implements vscode.Disposable {
       return;
     }
     if (!this.ready) {
-      this.waiting.set(event.kind, event);
+      // State and results are sent when it is ready, whether it missed them or not.
+      if (event.kind === 'info' || event.kind === 'error') {
+        this.waiting.set(event.kind, event);
+      }
       return;
     }
     void this.panel.webview.postMessage(event);
@@ -101,6 +105,7 @@ export function toResultView({ result, sql, editable }: ConsoleResult): QueryRes
     statementIndex: result.statementIndex,
     sql: sql.length > 500 ? `${sql.slice(0, 500)}…` : sql,
     columns: result.columns,
+    numeric: result.numeric ?? result.columns.map((_, index) => holdsNumbers(result.rows, index)),
     rows: result.rows.map((row) => row.map(toScalar)),
     rowCount: result.rowCount,
     truncated: result.truncated ?? false,
@@ -115,4 +120,13 @@ export function toResultView({ result, sql, editable }: ConsoleResult): QueryRes
       lockedRows: result.rows.flatMap((row, index) => (hasRowKey(editable, row) ? [] : [index])),
     },
   };
+}
+
+/** SQLite has no types for what a query computes, only the values themselves. */
+function holdsNumbers(rows: RawValue[][], index: number): boolean {
+  const kinds = new Set(['number', 'bigint']);
+  return (
+    rows.some((row) => row[index] !== null) &&
+    rows.every((row) => row[index] === null || kinds.has(typeof row[index]))
+  );
 }

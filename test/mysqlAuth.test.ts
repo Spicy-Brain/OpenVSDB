@@ -45,6 +45,8 @@ async function startGreedyServer(): Promise<{ port: number; received: string[]; 
   return { port: (server.address() as net.AddressInfo).port, received, close: () => server.close() };
 }
 
+const noSecrets = { getMySqlPassword: async () => undefined, getSshSecret: async () => undefined };
+
 describe('cleartext MySQL passwords', () => {
   for (const allowed of [false, true]) {
     it(`${allowed ? 'are sent when the user opted in' : 'are refused by default'}`, async () => {
@@ -61,8 +63,7 @@ describe('cleartext MySQL passwords', () => {
           allowClearTextAuth: allowed,
         },
         fakeTrust(false),
-        async () => undefined,
-        async () => undefined,
+        noSecrets,
       );
       server.close();
       assert.equal(result.ok, false);
@@ -97,10 +98,9 @@ describe('MySQL 8 logins without TLS', () => {
       await admin.query(`CREATE USER ${user} IDENTIFIED BY 'S3cret'`);
       const attempt = (password: string) =>
         testConnection(
-          { type: 'mysql', name: 'x', host: hostname, port: Number(port), user, password, database: '' },
+          { type: 'mysql', name: 'x', host: hostname, port: Number(port), user, password, database: 'information_schema' },
           fakeTrust(false),
-          async () => undefined,
-          async () => undefined,
+          noSecrets,
         );
       assert.match((await attempt('wrong')).message, /denied/);
       assert.deepEqual((await attempt('S3cret')).ok, true);

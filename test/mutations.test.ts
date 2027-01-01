@@ -1,6 +1,6 @@
 import { strict as assert } from 'assert';
 import { buildDelete, buildInsert, buildUpdate, rowIdAlias } from '../src/sql/mutations';
-import { ColumnInfo, TableInfo, WritableKeyInfo } from '../src/types';
+import { ColumnInfo, Scalar, TableInfo, WritableKeyInfo } from '../src/types';
 
 const column = (name: string, overrides: Partial<ColumnInfo> = {}): ColumnInfo => ({
   name,
@@ -48,6 +48,53 @@ describe('row mutations', () => {
     assert.equal(
       update.toLiteralSql('mysql'),
       "UPDATE `shop`.`users` SET `name` = 'O''Neil?', `token` = 0xdead WHERE `id` = 7",
+    );
+  });
+
+  it('writes each type the way its column reads it', () => {
+    const assigned = (dialect: 'mysql' | 'sqlite', dataType: string, value: Scalar, original: Scalar = null) => {
+      const info = table([column('id'), column('v', { dataType, isBinary: /^(bit|blob)/i.test(dataType) })], users.writableKey);
+      const update = buildUpdate(dialect, info, { key, changes: { v: value }, original: { v: original } })!;
+      return update.toLiteralSql(dialect).match(/SET .v. = (.*) WHERE/)![1];
+    };
+
+    // Numbers and text both have to reach a BIT as bytes.
+    assert.equal(assigned('mysql', 'bit(1)', 1), '0x01');
+    assert.equal(assigned('mysql', 'bit(1)', false), '0x00');
+    assert.equal(assigned('mysql', 'bit(8)', '49'), '0x31');
+    assert.equal(assigned('mysql', 'bit(16)', '0x0131'), '0x0131');
+    assert.equal(assigned('mysql', 'bit(64)', '18446744073709551615'), '0xffffffffffffffff');
+    assert.equal(assigned('mysql', 'bit(1)', null), 'NULL');
+    assert.throws(() => assigned('mysql', 'bit(1)', ''), /not a BIT value/);
+    assert.equal(assigned('mysql', 'year', 0), "'0000'");
+
+    assert.equal(assigned('mysql', 'timestamp', 'now()'), 'CURRENT_TIMESTAMP');
+    assert.equal(assigned('sqlite', 'TIMESTAMP', 'now()'), "datetime('now', 'localtime')");
+    assert.equal(assigned('mysql', 'varchar(9)', 'now()'), "'now()'");
+
+    assert.equal(assigned('sqlite', '', '2.50', 5), '2.5');
+    assert.equal(assigned('sqlite', '', '9007199254740993', 5), '9007199254740993');
+    assert.equal(assigned('sqlite', '', '5', '4'), "'5'");
+    assert.equal(assigned('sqlite', 'REAL', 'Infinity'), '9e999');
+  });
+
+  it('refuses hex that is not whole bytes instead of storing its characters', () => {
+    const edit = (token: string) => buildUpdate('mysql', users, { key, changes: { token }, original: { token: null } });
+    assert.throws(() => edit('0xabc'), /0xabc is not complete/);
+    assert.throws(() => edit('0xzz'), /0xzz is not complete/);
+    assert.deepEqual(edit('0x')?.params[0], new Uint8Array());
+    assert.equal(edit('hello')?.params[0], 'hello');
+  });
+
+  it('is not misled by names every object has', () => {
+    const info = table([column('id'), column('constructor'), column('name')], users.writableKey);
+    assert.equal(
+      buildUpdate('mysql', info, { key, changes: { name: 'x' }, original: { name: 'y' } })?.sql,
+      'UPDATE `shop`.`users` SET `name` = ? WHERE `id` = ?',
+    );
+    assert.equal(
+      buildInsert('mysql', info, { schema: 'shop', table: 'users', values: { name: 'x' } }).sql,
+      'INSERT INTO `shop`.`users` (`name`) VALUES (?)',
     );
   });
 

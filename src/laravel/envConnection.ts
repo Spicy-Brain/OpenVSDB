@@ -21,7 +21,7 @@ export function connectionFromEnv(
   composeText?: string,
 ): EnvConnection | undefined {
   const env = parseEnv(envText);
-  const url = parseUrl(env.DB_URL ?? env.DATABASE_URL);
+  const url = parseUrl(env.DB_URL ?? databaseUrlBeforeLaravel11(env.DATABASE_URL));
   const driver = url?.driver ?? env.DB_CONNECTION?.toLowerCase();
   const base = { name: nameOf(env, projectDir), environment: environmentOf(env.APP_ENV) };
 
@@ -44,6 +44,9 @@ export function connectionFromEnv(
   const host = url?.host || env.DB_HOST || '127.0.0.1';
   const port = toPort(url?.port) ?? toPort(env.DB_PORT) ?? 3306;
   const reachable = fromThisMachine(host, port, env, composeText);
+  if (!reachable) {
+    return undefined;
+  }
   return {
     input: {
       type: 'mysql',
@@ -74,9 +77,9 @@ export function isSameDatabase(input: ConnectionInput, existing: ConnectionMeta)
   );
 }
 
-/** The parts of dotenv syntax Laravel projects use. */
+/** The parts of dotenv syntax Laravel projects use, with the values its `env()` gives. */
 export function parseEnv(text: string): Record<string, string | undefined> {
-  const values: Record<string, string | undefined> = {};
+  const values: Record<string, string> = {};
   const expand = (value: string) =>
     value.replace(/(\\?)\$\{([A-Za-z_]\w*)\}/g, (whole, escaped: string, name: string) =>
       escaped ? whole.slice(1) : (values[name] ?? ''),
@@ -94,11 +97,29 @@ export function parseEnv(text: string): Record<string, string | undefined> {
     } else if (quoted?.[2] !== undefined) {
       values[name] = expand(quoted[2]).replace(/\\(["\\$])/g, '$1');
     } else {
-      const value = expand(raw.replace(/(^|\s)#.*$/, '').trim());
-      values[name] = value === 'null' || value === '(null)' ? undefined : value;
+      values[name] = expand(raw.replace(/#.*$/, '').trim());
     }
   }
-  return values;
+  return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, meaningOf(value)]));
+}
+
+/** Laravel reads these words as values, in quotes too. */
+function meaningOf(value: string): string | undefined {
+  switch (value.toLowerCase()) {
+    case 'null':
+    case '(null)':
+      return undefined;
+    case 'empty':
+    case '(empty)':
+      return '';
+    default:
+      return value;
+  }
+}
+
+/** Newer versions leave DATABASE_URL to other tools, so it may be about another database. */
+function databaseUrlBeforeLaravel11(value: string | undefined): string | undefined {
+  return /^(mysql|mariadb|sqlite):/i.test(value ?? '') ? value : undefined;
 }
 
 function parseUrl(value: string | undefined) {
@@ -110,7 +131,7 @@ function parseUrl(value: string | undefined) {
     const driver = url.protocol.replace(/:$/, '').toLowerCase();
     return {
       driver,
-      host: url.hostname,
+      host: url.hostname.replace(/^\[|\]$/g, ''),
       port: url.port,
       user: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
@@ -125,54 +146,92 @@ function parseUrl(value: string | undefined) {
 /**
  * `.env` is written for the application, which with Sail runs in a container
  * and reaches the database by its service name. From here that is a port
- * published on this machine.
+ * published on this machine, or nothing if the service publishes none.
  */
 function fromThisMachine(
   host: string,
   port: number,
   env: Record<string, string | undefined>,
   composeText: string | undefined,
-): { host: string; port: number } {
+): { host: string; port: number } | undefined {
   if (host === 'host.docker.internal') {
     return { host: '127.0.0.1', port };
   }
-  const isServiceName = /^[a-z][\w-]*$/i.test(host) && host.toLowerCase() !== 'localhost';
-  if (!isServiceName || (composeText === undefined && !env.FORWARD_DB_PORT)) {
-    return { host, port };
+  const forwarded = toPort(env.FORWARD_DB_PORT);
+  if (composeText === undefined || !composeService(composeText, host)) {
+    // Sail's own setting is the only sign that a bare name is a service.
+    const isServiceName = /^[a-z][\w-]*$/i.test(host) && host.toLowerCase() !== 'localhost';
+    return isServiceName && forwarded ? { host: '127.0.0.1', port: forwarded } : { host, port };
   }
-  const published = composeText === undefined ? undefined : publishedPort(composeText, host, port, env);
-  return { host: '127.0.0.1', port: published ?? toPort(env.FORWARD_DB_PORT) ?? port };
+  const published = publishedPort(composeText, host, port, env) ?? forwarded;
+  return published ? { host: '127.0.0.1', port: published } : undefined;
 }
 
 /** The host port a compose service publishes for `containerPort`. */
 export function publishedPort(
   composeText: string,
-  service: string,
+  host: string,
   containerPort: number,
   env: Record<string, string | undefined>,
 ): number | undefined {
-  const lines = composeText.split(/\r?\n/);
-  const indentOf = (line: string) => line.length - line.trimStart().length;
-  const start = lines.findIndex((line) => new RegExp(`^\\s+["']?${service}["']?:\\s*(#.*)?$`).test(line));
-  if (start === -1) {
-    return undefined;
-  }
+  const ports = yamlBlock(composeService(composeText, host) ?? [], 'ports') ?? [];
+  // Interpolation defaults contain colons, so resolve those first.
+  const resolved = ports
+    .join('\n')
+    .replace(/\$\{(\w+)(?::?-([^}]*))?\}/g, (_, name: string, fallback?: string) => env[name] || (fallback ?? ''));
 
-  for (const line of lines.slice(start + 1)) {
-    if (line.trim() && !line.trim().startsWith('#') && indentOf(line) <= indentOf(lines[start])) {
-      break;
-    }
-    const entry = /^\s*-\s*["']?([^"'#]+?)["']?\s*(#.*)?$/.exec(line)?.[1];
-    // Interpolation defaults contain colons, so resolve those first.
-    const resolved = entry?.replace(/\$\{(\w+)(?::?-([^}]*))?\}/g, (_, name: string, fallback?: string) =>
-      env[name] || (fallback ?? ''),
-    );
-    const mapping = /^(?:[\d.]+:)?(\d+):(\d+)(?:\/tcp)?$/.exec(resolved ?? '');
-    if (mapping && Number(mapping[2]) === containerPort) {
-      return Number(mapping[1]);
+  for (const entry of resolved.split(/^\s*-\s*/m)) {
+    const field = (name: string) => new RegExp(`^\\s*${name}:\\s*["']?(\\d+)`, 'm').exec(entry)?.[1];
+    const short = /^["']?(?:[\d.]+:)?(\d+):(\d+)(?:\/tcp)?["']?\s*$/.exec(entry);
+    const [published, target] = short ? [short[1], short[2]] : [field('published'), field('target')];
+    if (published && Number(target) === containerPort) {
+      return Number(published);
     }
   }
   return undefined;
+}
+
+/** The service other containers reach as `host`: by its own name, its container's, or an alias. */
+function composeService(composeText: string, host: string): string[] | undefined {
+  const lines = composeText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/(^|\s)#.*$/, ''))
+    .filter((line) => line.trim());
+  const services = yamlBlock(lines, 'services') ?? [];
+  const isAlsoCalled = (service: string[]) =>
+    [...service.join('\n').matchAll(/^\s*(?:container_name|aliases):((?:\s*-\s*\S+)+|.*)/gm)].some(([, names]) =>
+      names.match(/[\w.-]+/g)?.includes(host),
+    );
+  return (
+    yamlBlock(services, host) ??
+    services
+      .map((line) => yamlBlock(services, /^\s*["']?([\w.-]+)["']?\s*:\s*$/.exec(line)?.[1] ?? ''))
+      .find((service) => service && isAlsoCalled(service))
+  );
+}
+
+/**
+ * The lines below `key:`, which has to be on the outermost level of `lines`.
+ * An inline list is returned as one item per line.
+ */
+function yamlBlock(lines: string[], key: string): string[] | undefined {
+  const indentOf = (line: string) => line.length - line.trimStart().length;
+  const level = Math.min(...lines.map(indentOf));
+  const valueOf = (line: string) =>
+    indentOf(line) === level ? /^\s*(["']?)([\w.-]+)\1\s*:(?:\s+(.*))?$/.exec(line) : undefined;
+
+  const start = lines.findIndex((line) => valueOf(line)?.[2] === key);
+  if (start === -1) {
+    return undefined;
+  }
+  const inline = valueOf(lines[start])?.[3]?.trim();
+  if (inline?.startsWith('[')) {
+    return inline.replace(/^\[|\]$/g, '').split(',').map((item) => `- ${item.trim()}`);
+  }
+  const below = lines.slice(start + 1);
+  // Items of a list may start on the level of its key.
+  const end = below.findIndex((line) => indentOf(line) < level || valueOf(line));
+  return end === -1 ? below : below.slice(0, end);
 }
 
 function nameOf(env: Record<string, string | undefined>, projectDir: string): string {

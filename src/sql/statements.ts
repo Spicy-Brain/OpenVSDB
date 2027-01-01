@@ -1,5 +1,7 @@
 import { SqlDialect } from './identifier';
-import { Token, isSpace, isWord, readToken, significantTokens } from './lexer';
+import { Token, identifierName, isWord, readToken, significantTokens, skipSpace } from './lexer';
+import { WRITE_VERBS, isPlainStatement, mainVerbOfCte, readsOnly, setsSessionOnly, withoutParentheses } from './readOnlyCheck';
+import { BodyScanner, bodyScanner } from './routineBody';
 
 export interface SqlStatement {
   /** Statement text without the delimiter or leading comments. */
@@ -7,53 +9,107 @@ export interface SqlStatement {
   /** Offsets of `sql` in the script it came from. */
   start: number;
   end: number;
+  /** Where the comments above it begin; `start` when there are none. */
+  commentStart: number;
+  /** What ends it: `;`, unless a DELIMITER line said otherwise. */
+  delimiter: string;
 }
 
-/** CREATE targets whose body may contain semicolons between BEGIN and END. */
-const COMPOUND_OBJECTS = ['TRIGGER', 'PROCEDURE', 'FUNCTION', 'EVENT'];
-const SIMPLE_OBJECTS = ['TABLE', 'VIEW', 'INDEX', 'DATABASE', 'SCHEMA', 'USER', 'ROLE', 'SERVER', 'VIRTUAL'];
-/** `END IF`, `END LOOP`, … close blocks this splitter never counted as opened. */
-const UNCOUNTED_BLOCKS = ['IF', 'LOOP', 'WHILE', 'REPEAT'];
+/** Tokens between two chances to do something else. */
+const SLICE_TOKENS = 2000;
+const SLICE_MS = 20;
 
 /**
- * Split a script into statements. Understands trigger/procedure bodies
- * (`BEGIN … ; … END`) and the MySQL client's `DELIMITER` directive, so dumps
- * and trigger definitions run as one statement each. Comment-only chunks are
- * dropped.
+ * Split a script into statements, the way the mysql and sqlite3 clients would
+ * run it: with trigger bodies, `DELIMITER`, `\G`, and `USE` without a
+ * semicolon. Unlike the mysql client it also keeps `BEGIN … END` bodies
+ * together where no DELIMITER was set. Comment-only chunks are dropped.
  */
-export function splitStatements(script: string, dialect: SqlDialect): SqlStatement[] {
-  const statements: SqlStatement[] = [];
-  let delimiter = ';';
-  let pos = 0;
+export function splitStatements(script: string, dialect: SqlDialect, delimiter = ';'): SqlStatement[] {
+  const splitting = split(script, dialect, delimiter);
+  for (;;) {
+    const step = splitting.next();
+    if (step.done) {
+      return step.value;
+    }
+  }
+}
 
+/** {@link splitStatements} for files of any size: lets other work run in between. */
+export async function splitStatementsAsync(
+  script: string,
+  dialect: SqlDialect,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<SqlStatement[]> {
+  const splitting = split(script, dialect, ';');
+  let started = performance.now();
+  for (;;) {
+    signal?.throwIfAborted();
+    const step = splitting.next();
+    if (step.done) {
+      return step.value;
+    }
+    if (performance.now() - started > SLICE_MS) {
+      await new Promise((resolve) => setImmediate(resolve));
+      started = performance.now();
+    }
+  }
+}
+
+function* split(script: string, dialect: SqlDialect, initialDelimiter: string): Generator<void, SqlStatement[]> {
+  const statements: SqlStatement[] = [];
+  let delimiter = initialDelimiter;
+  let pos = 0;
+  let steps = 0;
+  /** Just past the last delimiter. */
+  let previousEnd = 0;
+
+  let commentStart = -1;
   let start = -1;
   let end = -1;
   let firstWord = '';
-  let compound: boolean | undefined;
-  let depth = 0;
+  let previous: Token | undefined;
+  let body: BodyScanner | undefined;
 
-  const reset = () => {
-    start = -1;
-    end = -1;
-    firstWord = '';
-    compound = undefined;
-    depth = 0;
-  };
   const flush = () => {
     if (start !== -1) {
-      statements.push({ sql: script.slice(start, end), start, end });
+      statements.push({
+        sql: script.slice(start, end),
+        start,
+        end,
+        commentStart: commentStart === -1 ? start : commentStart,
+        delimiter,
+      });
     }
-    reset();
+    previousEnd = pos;
+    commentStart = -1;
+    start = -1;
+    previous = undefined;
+    body = undefined;
   };
 
-  while (pos < script.length) {
-    if (isSpace(script[pos])) {
-      pos += 1;
+  for (;;) {
+    steps += 1;
+    if (steps % SLICE_TOKENS === 0) {
+      yield;
+    }
+    pos = skipSpace(script, pos);
+    if (pos >= script.length) {
+      break;
+    }
+    if (!body?.open && script.startsWith(delimiter, pos)) {
+      pos += delimiter.length;
+      flush();
       continue;
     }
-
-    if (depth === 0 && script.startsWith(delimiter, pos)) {
-      pos += delimiter.length;
+    if (dialect === 'mysql' && script[pos] === '\\' && /[gG]/.test(script[pos + 1] ?? '')) {
+      pos += 2;
+      flush();
+      continue;
+    }
+    // The client takes `USE shop` for complete at the end of its line.
+    if (firstWord === 'USE' && previous && previous.start !== start && script.slice(end, pos).includes('\n')) {
+      pos = end;
       flush();
       continue;
     }
@@ -62,9 +118,10 @@ export function splitStatements(script: string, dialect: SqlDialect): SqlStateme
 
     if (dialect === 'mysql' && start === -1 && isWord(token, 'DELIMITER')) {
       const newline = script.indexOf('\n', token.end);
-      const lineEnd = newline === -1 ? script.length : newline;
-      delimiter = script.slice(token.end, lineEnd).trim().split(/\s/)[0] || ';';
-      pos = lineEnd;
+      pos = newline === -1 ? script.length : newline;
+      const argument = /^\s*(?:(['"`])(.+?)\1|(\S+))/.exec(script.slice(token.end, pos));
+      delimiter = argument?.[2] ?? argument?.[3] ?? delimiter;
+      flush();
       continue;
     }
 
@@ -72,6 +129,8 @@ export function splitStatements(script: string, dialect: SqlDialect): SqlStateme
     if (token.kind === 'comment') {
       if (start !== -1) {
         end = token.end;
+      } else if (commentStart === -1 && !isTrailingComment(script, previousEnd, token)) {
+        commentStart = token.start;
       }
       continue;
     }
@@ -79,51 +138,47 @@ export function splitStatements(script: string, dialect: SqlDialect): SqlStateme
     if (start === -1) {
       start = token.start;
       firstWord = token.kind === 'word' ? token.text.toUpperCase() : '';
-    }
-    end = token.end;
-
-    if (token.kind !== 'word' || (firstWord !== 'CREATE' && firstWord !== 'ALTER')) {
-      continue;
-    }
-    if (compound === undefined) {
-      if (isWord(token, ...COMPOUND_OBJECTS)) {
-        compound = true;
-      } else if (isWord(token, ...SIMPLE_OBJECTS)) {
-        compound = false;
+      // With another delimiter, that one alone ends a statement.
+      if (delimiter === ';' && (firstWord === 'CREATE' || firstWord === 'ALTER')) {
+        body = bodyScanner(dialect);
       }
-    } else if (compound) {
-      if (isWord(token, 'BEGIN', 'CASE')) {
-        depth += 1;
-      } else if (isWord(token, 'END') && depth > 0) {
-        const following = peekWord(script, pos, dialect);
-        if (!following || !isWord(following, ...UNCOUNTED_BLOCKS)) {
-          depth -= 1;
-          if (following && isWord(following, 'CASE')) {
-            pos = following.end;
-            end = following.end;
-          }
-        }
-      }
+    } else if (firstWord === 'CREATE' && dialect === 'mysql' && isWord(previous, 'AS') && token.text[0] === '$') {
+      pos = endOfDollarQuoted(script, token.start) ?? pos;
     }
+    end = pos;
+    previous = token;
+    body?.read(token);
   }
 
   flush();
   return statements;
 }
 
-function peekWord(script: string, pos: number, dialect: SqlDialect): Token | undefined {
-  let at = pos;
-  while (at < script.length && isSpace(script[at])) {
-    at += 1;
-  }
-  return at < script.length ? readToken(script, at, dialect) : undefined;
+/** Whether a comment is about the statement that ended on the same line. */
+function isTrailingComment(script: string, previousEnd: number, comment: Token): boolean {
+  return (
+    previousEnd > 0 && !comment.text.startsWith('/*') && !script.slice(previousEnd, comment.start).includes('\n')
+  );
 }
 
-/** The statement at `offset`, preferring the one that ends right before it. */
+/** Where `$$ … $$` or `$js$ … $js$` ends: the body of a routine in another language. */
+function endOfDollarQuoted(script: string, pos: number): number | undefined {
+  const quote = /^\$[\w\u0080-\uffff]*\$/.exec(script.slice(pos, pos + 100))?.[0];
+  if (!quote) {
+    return undefined;
+  }
+  const close = script.indexOf(quote, pos + quote.length);
+  return close === -1 ? script.length : close + quote.length;
+}
+
+/**
+ * The statement at `offset`, counting the comments above it as part of it.
+ * Between two statements it is the one before, whose end was just typed.
+ */
 export function statementAt(statements: SqlStatement[], offset: number): SqlStatement | undefined {
   return (
-    statements.find((statement) => offset >= statement.start && offset <= statement.end + 1) ??
-    [...statements].reverse().find((statement) => statement.start <= offset) ??
+    statements.find((statement) => statement.commentStart <= offset && offset <= statement.end) ??
+    statements.findLast((statement) => statement.start <= offset) ??
     statements[0]
   );
 }
@@ -147,35 +202,27 @@ export interface StatementInfo {
   unfiltered: boolean;
 }
 
-const WRITE_VERBS = ['INSERT', 'UPDATE', 'DELETE', 'REPLACE'];
-
-/** PRAGMAs that only report. Everything else may write or change behaviour. */
-const READ_PRAGMAS = new Set([
-  'collation_list', 'compile_options', 'database_list', 'foreign_key_check', 'foreign_key_list',
-  'function_list', 'index_info', 'index_list', 'index_xinfo', 'integrity_check', 'module_list',
-  'pragma_list', 'quick_check', 'table_info', 'table_list', 'table_xinfo',
-]);
-
-/**
- * Functions a "read" can call that affect the server, wait, or read files.
- * Rejected in read-only statements because SELECT is not enough of a guarantee.
- */
-const UNSAFE_FUNCTIONS = new Set([
-  'BENCHMARK', 'GET_LOCK', 'LOAD_EXTENSION', 'LOAD_FILE', 'MASTER_POS_WAIT', 'RELEASE_ALL_LOCKS',
-  'RELEASE_LOCK', 'SLEEP', 'SOURCE_POS_WAIT', 'WAIT_FOR_EXECUTED_GTID_SET', 'WRITEFILE',
-]);
+/** Verbs that say enough on their own, however long the statement is. */
+const STRUCTURE_VERBS = ['CREATE', 'DROP', 'ALTER', 'TRUNCATE', 'RENAME'];
 
 export function classifyStatement(sql: string, dialect: SqlDialect): StatementInfo {
-  const tokens = significantTokens(sql, dialect);
-  const head = leadingWord(tokens);
-  const second = tokens[1]?.kind === 'word' ? tokens[1].text.toUpperCase() : '';
   const info = (kind: StatementKind, verb: string, unfiltered = false): StatementInfo => ({ kind, verb, unfiltered });
+  const [head, second] = firstWords(sql, dialect);
+  if (head === 'INSERT' || head === 'REPLACE') {
+    return info('write', head);
+  }
+  if (STRUCTURE_VERBS.includes(head)) {
+    return info('ddl', [head, second].filter(Boolean).join(' '));
+  }
 
-  if (isReadOnlyStatement(sql, dialect)) {
+  const tokens = significantTokens(sql, dialect);
+  if (readsOnly(tokens, dialect)) {
     return info('read', head);
   }
-  // The server runs what is inside /*! … */ too, whatever comes before it.
-  if (tokens.some((token) => token.kind === 'execComment') && !WRITE_VERBS.includes(head)) {
+  if (head === 'UPDATE' || head === 'DELETE') {
+    return info('write', head, isUnfiltered(tokens));
+  }
+  if (!isPlainStatement(tokens)) {
     return info('ddl', head || 'statement');
   }
 
@@ -192,153 +239,91 @@ export function classifyStatement(sql: string, dialect: SqlDialect): StatementIn
     case 'USE':
       return info('session', head);
     case 'SET':
-      return info(isHarmlessSet(tokens) ? 'session' : 'ddl', head);
+      return info(setsSessionOnly(tokens) ? 'session' : 'ddl', head);
     case 'WITH': {
       const main = mainVerbOfCte(tokens) ?? head;
-      return info(WRITE_VERBS.includes(main) ? 'write' : 'ddl', main, isUnfiltered(main, tokens));
+      const unfiltered = (main === 'UPDATE' || main === 'DELETE') && isUnfiltered(tokens);
+      return info(WRITE_VERBS.includes(main) ? 'write' : 'ddl', main, unfiltered);
     }
     default:
-      if (WRITE_VERBS.includes(head)) {
-        return info('write', head, isUnfiltered(head, tokens));
-      }
-      if (['CREATE', 'DROP', 'ALTER', 'TRUNCATE', 'RENAME'].includes(head)) {
-        return info('ddl', [head, second].filter(Boolean).join(' '));
-      }
       return info('ddl', head || 'statement');
   }
 }
 
-/**
- * Whether one statement provably only reads. Deliberately conservative: a false
- * negative means a query has to be run elsewhere, a false positive means a
- * "read-only" connection or AI tool writes. Callers still run it on a session
- * the database itself has made read-only; this check is the first of two locks.
- */
+/** The first two words in upper case; empty where there is something else. */
+function firstWords(sql: string, dialect: SqlDialect): [string, string] {
+  const words: string[] = [];
+  let pos = skipSpace(sql, 0);
+  while (pos < sql.length && words.length < 2) {
+    const token = readToken(sql, pos, dialect);
+    pos = skipSpace(sql, token.end);
+    if (token.kind !== 'comment' && (token.text !== '(' || words.length > 0)) {
+      words.push(token.kind === 'word' ? token.text.toUpperCase() : '');
+    }
+  }
+  return [words[0] ?? '', words[1] ?? ''];
+}
+
+/** No WHERE or LIMIT of its own; one in a subquery limits something else. */
+function isUnfiltered(tokens: Token[]): boolean {
+  return !withoutParentheses(tokens).some((token) => isWord(token, 'WHERE', 'LIMIT'));
+}
+
 export function isReadOnlyStatement(sql: string, dialect: SqlDialect): boolean {
-  if (splitStatements(sql, dialect).length !== 1) {
-    return false;
-  }
-
-  const tokens = significantTokens(sql, dialect);
-  // The server executes what is inside /*! … */, and we don't parse it.
-  if (tokens.some((token) => token.kind === 'execComment')) {
-    return false;
-  }
-  return readsOnly(tokens, dialect);
+  return readsOnly(significantTokens(sql, dialect), dialect);
 }
 
-function readsOnly(tokens: Token[], dialect: SqlDialect): boolean {
-  switch (leadingWord(tokens)) {
-    case 'SELECT':
-    case 'VALUES':
-    case 'TABLE':
-      return isPureSelect(tokens);
-    case 'WITH':
-      return ['SELECT', 'VALUES', 'TABLE'].includes(mainVerbOfCte(tokens) ?? '') && isPureSelect(tokens);
-    case 'SHOW':
-      return dialect === 'mysql';
-    case 'DESCRIBE':
-    case 'DESC':
-      return dialect === 'mysql';
-    case 'EXPLAIN': {
-      if (dialect === 'sqlite') {
-        return true;
-      }
-      // EXPLAIN ANALYZE runs the statement it explains.
-      const analyze = tokens.findIndex((token) => isWord(token, 'ANALYZE'));
-      if (analyze === -1) {
-        return true;
-      }
-      const inner = tokens.slice(analyze + 1);
-      const body = inner.findIndex((token) => isWord(token, 'SELECT', 'WITH', 'TABLE', ...WRITE_VERBS));
-      return body !== -1 && readsOnly(inner.slice(body), dialect);
-    }
-    case 'PRAGMA': {
-      if (dialect !== 'sqlite' || tokens.some((token) => token.text === '=')) {
-        return false;
-      }
-      const dotted = tokens[2]?.text === '.';
-      const name = (dotted ? tokens[3] : tokens[1])?.text.toLowerCase() ?? '';
-      return READ_PRAGMAS.has(name);
-    }
+/** The database a `USE` statement chooses; undefined for any other statement. */
+export function usedDatabase(sql: string, dialect: SqlDialect): string | undefined {
+  if (dialect !== 'mysql' || !/^use\b/i.test(sql)) {
+    return undefined;
+  }
+  const name = significantTokens(sql, dialect)[1];
+  return name && identifierName(name);
+}
+
+/**
+ * Whether a statement leaves something in its session that later ones may rely
+ * on: variables, settings, temporary tables, attached files. `USE` is not one.
+ */
+export function changesSession(sql: string, dialect: SqlDialect): boolean {
+  const [head, second] = firstWords(sql, dialect);
+  switch (head) {
+    case 'SET':
+      return second !== 'NAMES' || !usesUtf8(significantTokens(sql, dialect));
+    case 'ATTACH':
+    case 'LOCK':
+    case 'PREPARE':
+      return true;
+    case 'CREATE':
+      return second === 'TEMPORARY' || second === 'TEMP';
+    case 'PRAGMA':
+      return !isReadOnlyStatement(sql, dialect);
+    case 'INSERT':
+    case 'REPLACE':
+      return false;
     default:
-      return false;
+      return /:=|\binto\s+@/i.test(sql);
   }
 }
 
-/** A SELECT with no INTO, no row locks, and no calls to unsafe functions. */
-function isPureSelect(tokens: Token[]): boolean {
-  return !tokens.some((token, index) => {
-    if (token.kind !== 'word') {
-      return false;
-    }
-    const word = token.text.toUpperCase();
-    if (word === 'INTO') {
-      return true;
-    }
-    if (word === 'FOR' && isWord(tokens[index + 1], 'UPDATE', 'SHARE')) {
-      return true;
-    }
-    if (word === 'LOCK' && isWord(tokens[index + 1], 'IN')) {
-      return true;
-    }
-    return UNSAFE_FUNCTIONS.has(word) && tokens[index + 1]?.text === '(';
-  });
-}
-
-/** The verb after a WITH clause's CTE list: the first one outside parentheses. */
-function mainVerbOfCte(tokens: Token[]): string | undefined {
-  let depth = 0;
-  for (const token of tokens) {
-    if (token.text === '(') {
-      depth += 1;
-    } else if (token.text === ')') {
-      depth -= 1;
-    } else if (depth === 0 && isWord(token, 'SELECT', 'VALUES', 'TABLE', ...WRITE_VERBS)) {
-      return token.text.toUpperCase();
-    }
-  }
-  return undefined;
-}
-
-function leadingWord(tokens: Token[]): string {
-  const first = tokens.find((token) => token.text !== '(');
-  return first?.kind === 'word' ? first.text.toUpperCase() : '';
-}
-
-function isUnfiltered(verb: string, tokens: Token[]): boolean {
-  return (verb === 'UPDATE' || verb === 'DELETE') && !tokens.some((token) => isWord(token, 'WHERE', 'LIMIT'));
-}
-
-/** `SET NAMES x [COLLATE y]`, or a SET that assigns to user variables only. */
-function isHarmlessSet(tokens: Token[]): boolean {
-  if (isWord(tokens[1], 'NAMES')) {
-    return tokens.length === 3 || (tokens.length === 5 && isWord(tokens[3], 'COLLATE'));
-  }
-
-  // One SET takes several assignments, and `SET @a = 1, GLOBAL b = 2` is not
-  // harmless because of how it starts.
-  const starts = [1];
-  let depth = 0;
-  tokens.forEach((token, index) => {
-    if (token.text === '(') {
-      depth += 1;
-    } else if (token.text === ')') {
-      depth -= 1;
-    } else if (token.text === ',' && depth === 0) {
-      starts.push(index + 1);
-    }
-  });
-  return starts.every((index) => tokens[index]?.text === '@' && tokens[index + 1] && tokens[index + 1].text !== '@');
+/** `SET NAMES` with a character set in which every letter arrives as itself. */
+function usesUtf8(setNames: Token[]): boolean {
+  return /^['"]?utf8(?:mb[34])?['"]?$/i.test(setNames[2]?.text ?? '');
 }
 
 /** Whether a read-only connection may run this from a console. */
 export function allowedOnReadOnly(sql: string, dialect: SqlDialect): boolean {
-  const { kind } = classifyStatement(sql, dialect);
+  const { kind, verb } = classifyStatement(sql, dialect);
+  const words = kind === 'transaction' || kind === 'session' ? significantTokens(sql, dialect) : [];
   if (kind === 'transaction') {
     // START TRANSACTION READ WRITE would override the session's read-only mode.
-    const words = significantTokens(sql, dialect);
     return !words.some((token, index) => isWord(token, 'READ') && isWord(words[index + 1], 'WRITE'));
+  }
+  if (verb === 'SET' && isWord(words[1], 'NAMES')) {
+    // In other character sets a letter can turn into a quote or a backslash on
+    // its way to the server, which then sees another statement than we do.
+    return usesUtf8(words);
   }
   return kind === 'read' || kind === 'session';
 }
@@ -349,7 +334,7 @@ export function allowedOnReadOnly(sql: string, dialect: SqlDialect): boolean {
  * statement and *run* the rest.
  */
 export function toExplain(sql: string, dialect: SqlDialect): string | undefined {
-  const head = leadingWord(significantTokens(sql, dialect));
+  const [head] = firstWords(sql, dialect);
   if (head === 'EXPLAIN') {
     return isReadOnlyStatement(sql, dialect) ? sql : undefined;
   }

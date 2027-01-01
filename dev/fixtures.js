@@ -5,7 +5,7 @@
 //
 // Loaded before the webview bundle by the dev/*.html pages, which set
 // window.__dbxSurface. Add ?prod, ?readonly (table), or ?single (query) to the
-// address to see those states.
+// address to see those states, and ?theme= (see theme.js) for another theme.
 (() => {
   const FIRST = ['Ada', 'Grace', 'Alan', 'Edsger', 'Barbara', 'Donald', 'Margaret', 'Tony', 'Radia', 'Vint'];
   const LAST = ['Lovelace', 'Hopper', 'Turing', 'Dijkstra', 'Liskov', 'Knuth', 'Hamilton', 'Hoare', 'Perlman', 'Cerf'];
@@ -262,6 +262,10 @@
           message: `[harness] Would export (${message.selection.length} selected row(s) offered).`,
         }];
 
+      // The host only keeps these for when the page goes away.
+      case 'stagedEdits':
+        return [];
+
       default:
         return [{ kind: 'info', message: `[harness] Unhandled request: ${message.kind}` }];
     }
@@ -343,7 +347,8 @@
   ];
 
   function treeState() {
-    return { kind: 'state', connections, tree: treeNodes, folders, suggestions };
+    // A copy, as after a real message: the nodes change while it is on its way.
+    return structuredClone({ kind: 'state', connections, tree: treeNodes, folders, suggestions });
   }
 
   function handleExplorerMessage(message) {
@@ -405,14 +410,18 @@
         if (!node) {
           return [{ kind: 'error', message: 'Connection not found.' }];
         }
-        if (node.connectionId === 'fixture-mysql') {
-          node.status = 'error';
-          node.message = 'MySQL connection refused. Check host, port, and network access.';
-        } else {
-          node.status = 'connected';
-          delete node.message;
-          node.schemas = fixtureSchemas[node.connectionId] || [];
-        }
+        node.status = 'connecting';
+        delete node.message;
+        setTimeout(() => {
+          if (node.connectionId === 'fixture-mysql') {
+            node.status = 'error';
+            node.message = 'MySQL connection refused. Check host, port, and network access.';
+          } else {
+            node.status = 'connected';
+            node.schemas = fixtureSchemas[node.connectionId] || [];
+          }
+          window.dispatchEvent(new MessageEvent('message', { data: treeState() }));
+        }, 800);
         return [treeState()];
       }
 
@@ -509,6 +518,7 @@
         statementIndex: 0,
         sql: 'SELECT id, name, email, role, score\nFROM users',
         columns: ['id', 'name', 'email', 'role', 'score'],
+        numeric: [true, false, false, false, true],
         rows: rows.slice(0, 20).map((r) => [r.id, r.name, r.email, r.role, r.score]),
         rowCount: 20,
         truncated: true,
@@ -523,6 +533,7 @@
         statementIndex: 1,
         sql: "SELECT count(*), count(*), '<b>x</b>' AS \"a.b\" FROM users",
         columns: ['count(*)', 'count(*)', 'a.b'],
+        numeric: [true, true, false],
         rows: [[137, '9007199254740993', '<b>x</b>']],
         rowCount: 1,
         truncated: false,
@@ -532,6 +543,7 @@
         statementIndex: 2,
         sql: 'UPDATE users SET active = 1',
         columns: [],
+        numeric: [],
         rows: [],
         rowCount: 0,
         truncated: false,
@@ -588,6 +600,9 @@
 
       case 'exportResult':
         return [{ kind: 'info', message: `[harness] Would export result ${message.resultIndex + 1}.` }];
+
+      case 'stagedEdits':
+        return [];
 
       default:
         return [{ kind: 'info', message: `[harness] Unhandled request: ${message.kind}` }];

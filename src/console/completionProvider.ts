@@ -24,6 +24,8 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
   constructor(
     private readonly schemaCache: SchemaCache,
     private readonly connectionOf: (document: vscode.TextDocument) => Promise<ConnectionMeta | undefined>,
+    /** The database chosen by a `USE` that ran, if one did. */
+    private readonly usedDatabaseOf: (document: vscode.TextDocument) => string | undefined,
   ) {}
 
   async provideCompletionItems(
@@ -48,7 +50,7 @@ export class SqlCompletionProvider implements vscode.CompletionItemProvider {
     const suggestions = await suggest(
       context,
       {
-        defaultSchema: defaultSchemaOf(connection),
+        defaultSchema: context.database ?? this.usedDatabaseOf(document) ?? defaultSchemaOf(connection),
         schemas: () => this.schemaCache.schemas(connection.id),
         columns: (schema) => this.schemaCache.columns(connection.id, schema),
       },

@@ -1,5 +1,6 @@
-import { DatabaseSession } from '../db/client';
-import { ScriptError, runStatements } from './scriptRunner';
+import { constants } from 'node:buffer';
+import { DatabaseSession, QueryCancelledError } from '../db/client';
+import { ScriptError } from './scriptRunner';
 import { SqlStatement, classifyStatement } from './statements';
 
 export interface ImportOutcome {
@@ -7,8 +8,10 @@ export interface ImportOutcome {
   completed: number;
   affectedRows: number;
   error?: ScriptError;
-  /** Nothing the script did was kept. */
+  /** Nothing the script did was kept, except as {@link partlyKept} says. */
   rolledBack: boolean;
+  /** The rollback did not undo rows in tables without transactions, such as MyISAM. */
+  partlyKept?: boolean;
   /** The script opened a transaction and never finished it; that part is undone. */
   unfinishedTransaction: boolean;
 }
@@ -23,6 +26,12 @@ export function decodeScript(bytes: Uint8Array): string {
   try {
     return new TextDecoder(encoding, { fatal: true }).decode(bytes);
   } catch {
+    if (bytes.length > constants.MAX_STRING_LENGTH) {
+      throw new Error(
+        `This file is too large to import here: the limit is ${Math.floor(constants.MAX_STRING_LENGTH / 1024 / 1024)} MB. ` +
+          'Load it with the "mysql" or "sqlite3" command-line client instead.',
+      );
+    }
     throw new Error(
       'The file is not UTF-8 text, so importing it would damage its data. For a dump with binary columns, ' +
         'create it with "mysqldump --hex-blob"; otherwise save the file as UTF-8 first.',
@@ -63,13 +72,20 @@ export async function importScript(
       };
       break;
     }
-    const { results, error } = await runStatements(session, [statement], { maxRows: 0 });
-    if (error) {
-      outcome.error = { ...error, statementIndex: outcome.completed };
+    try {
+      for (const { affectedRows } of await session.run(statement.sql, { maxRows: 0, scriptFile: true })) {
+        outcome.affectedRows += affectedRows ?? 0;
+      }
+    } catch (error) {
+      outcome.error = {
+        message: error instanceof Error ? error.message : String(error),
+        statement,
+        statementIndex: outcome.completed,
+        cancelled: error instanceof QueryCancelledError,
+      };
       break;
     }
     outcome.completed += 1;
-    outcome.affectedRows += results.reduce((total, result) => total + (result.affectedRows ?? 0), 0);
     options.onProgress?.(outcome.completed);
   }
 
@@ -81,6 +97,7 @@ export async function importScript(
       await session.run('COMMIT', { maxRows: 0 });
     } else {
       await session.run('ROLLBACK', { maxRows: 0 });
+      outcome.partlyKept = await rollbackWasIncomplete(session);
       outcome.rolledBack = atomic;
       outcome.unfinishedTransaction = !atomic;
     }
@@ -90,6 +107,16 @@ export async function importScript(
     outcome.unfinishedTransaction = !atomic;
   }
   return outcome;
+}
+
+const ER_WARNING_NOT_COMPLETE_ROLLBACK = 1196;
+
+async function rollbackWasIncomplete(session: DatabaseSession): Promise<boolean> {
+  if (session.dialect !== 'mysql') {
+    return false;
+  }
+  const [{ rows }] = await session.run('SHOW WARNINGS', { maxRows: 100 });
+  return rows.some(([, code]) => Number(code) === ER_WARNING_NOT_COMPLETE_ROLLBACK);
 }
 
 function canRunAtomically(session: DatabaseSession, statements: SqlStatement[]): boolean {

@@ -27,6 +27,18 @@ describe('guardStatements', () => {
       assert.deepEqual(verdict.details, ['⚠ No WHERE: DELETE FROM users', 'UPDATE users SET a = 1 WHERE id = 2']);
     }
   });
+
+  it('lists the worst first, so that none of it is left out', () => {
+    const verdict = guard(`${'INSERT INTO log VALUES (1); '.repeat(12)} DELETE FROM users; TRUNCATE users`, 'prod');
+    const details = verdict.action === 'confirm' ? verdict.details : [];
+    assert.deepEqual(details.slice(0, 3), ['⚠ No WHERE: DELETE FROM users', 'TRUNCATE users', 'INSERT INTO log VALUES (1)']);
+    assert.equal(details.at(-1), '…and 6 more');
+  });
+
+  it('says why it refuses a query on a read-only connection', () => {
+    const verdict = guard('SELECT * FROM users FOR UPDATE', undefined, true);
+    assert.match(verdict.action === 'block' ? verdict.message : '', /may do more than read: lock rows/);
+  });
 });
 
 for (const engine of testDatabases) {
@@ -83,7 +95,7 @@ for (const engine of testDatabases) {
 
       const edits = [{ rowIndex: 1, changes: { 0: "it's" } }];
       assert.deepEqual(console.previewEdits(id, 0, edits).length, 1);
-      assert.match(console.previewEdits(id, 0, edits)[0], /SET .name. = 'it''s' WHERE .id. = 2;$/);
+      assert.match(console.previewEdits(id, 0, edits)[0], /SET .name. = 'it''s' WHERE (.nodes.\.)?.id. = 2;$/);
       assert.deepEqual(await console.applyEdits(id, 0, edits), [{ rowIndex: 1, changes: { 0: "it's" } }]);
       assert.equal(console.resultOf(id, 0).result.rows[1][0], "it's");
       assert.deepEqual(await names(), ['one', "it's", 'three']);
@@ -110,7 +122,7 @@ for (const engine of testDatabases) {
     it('never applies an edit to the results of a later run', async () => {
       const first = await run('SELECT id, name FROM nodes ORDER BY id');
       const edits = [{ rowIndex: 0, changes: { 1: 'mine' } }];
-      assert.match(console.previewEdits(first.id, 0, edits)[0], /WHERE .id. = 1;$/);
+      assert.match(console.previewEdits(first.id, 0, edits)[0], /WHERE (.nodes.\.)?.id. = 1;$/);
       await run('SELECT id, name FROM nodes ORDER BY id DESC');
       assert.throws(() => console.previewEdits(first.id, 0, edits), /no longer available/);
       await assert.rejects(console.applyEdits(first.id, 0, edits), /no longer available/);
@@ -186,6 +198,73 @@ for (const engine of testDatabases) {
       assert.deepEqual(await names(), ['kept', 'two', 'three']);
     });
 
+    it('puts edits back that were made in a transaction and rolled back with it', async () => {
+      const { id } = await run('BEGIN; SELECT id, name FROM nodes ORDER BY id');
+      const edit = (rowIndex: number, name: string) => console.applyEdits(id, 1, [{ rowIndex, changes: { 1: name } }]);
+      const shown = () => console.resultOf(id, 1).result.rows.map((row) => row[1]);
+      await edit(0, 'draft');
+      await edit(0, 'draft 2');
+      await edit(1, 'other');
+      assert.deepEqual(shown(), ['draft 2', 'other', 'three']);
+      assert.deepEqual(console.takeRolledBackEdits(), []);
+
+      await console.finishTransaction('ROLLBACK');
+      assert.deepEqual(shown(), ['one', 'two', 'three']);
+      const [cells] = console.takeRolledBackEdits();
+      assert.deepEqual({ ...cells, rows: cells.rows.length }, { runId: id, resultIndex: 1, rows: 3 });
+      assert.deepEqual(cells.rows[0], { rowIndex: 1, changes: { 1: 'two' } });
+      assert.deepEqual(cells.rows[2], { rowIndex: 0, changes: { 1: 'one' } }, 'the oldest value comes last');
+      assert.deepEqual(console.takeRolledBackEdits(), []);
+      assert.deepEqual(await edit(0, 'mine'), [{ rowIndex: 0, changes: { 1: 'mine' } }]);
+    });
+
+    it('keeps edits that were committed, and puts them back when the connection is lost', async () => {
+      const { id } = await run('BEGIN; SELECT id, name FROM nodes ORDER BY id');
+      const edits = [{ rowIndex: 0, changes: { 1: 'kept' } }];
+      await console.applyEdits(id, 1, edits);
+      await console.finishTransaction('COMMIT');
+      await console.applyEdits(id, 1, [{ rowIndex: 1, changes: { 1: 'also kept' } }]);
+      const again = await run('BEGIN; SELECT id, name FROM nodes ORDER BY id');
+      await console.applyEdits(again.id, 1, [{ rowIndex: 2, changes: { 1: 'lost' } }]);
+      await client.dispose();
+      client = await database.open();
+      assert.deepEqual(console.resultOf(again.id, 1).result.rows.map((row) => row[1]), ['kept', 'also kept', 'three']);
+      assert.equal(console.takeRolledBackEdits().length, 1);
+    });
+
+    it('goes through a long script in little more time than the database needs', async function () {
+      this.timeout(30_000);
+      const inserts = `INSERT INTO nodes (name) VALUES ('${'x'.repeat(15)}'); -- ${'some words to read '.repeat(5)}\n`;
+      const running = run(`BEGIN; ${inserts.repeat(3000)} COMMIT`);
+      let longest = 0;
+      let last = performance.now();
+      const timer = setInterval(() => {
+        longest = Math.max(longest, performance.now() - last);
+        last = performance.now();
+      }, 10);
+      assert.equal((await running).results.length, 3002);
+      clearInterval(timer);
+      assert.ok(longest < 1000, `blocked for ${longest} ms`);
+    });
+
+    it('stops once when what the session had set is gone', async () => {
+      const set = database.dialect === 'mysql' ? 'SET @keep = 42, autocommit = 0' : 'CREATE TEMP TABLE keep (n INTEGER)';
+      await run(set);
+      await client.dispose();
+      client = await database.open();
+      await assert.rejects(run("UPDATE nodes SET name = 'unsafe'"), /Nothing was run: the connection was closed/);
+      assert.deepEqual(await names(), ['one', 'two', 'three']);
+      assert.equal((await run('SELECT * FROM nodes')).results.length, 1);
+    });
+
+    it('previews edits in the right dialect after the connection is lost', async () => {
+      const { id } = await run('SELECT id, name FROM nodes ORDER BY id');
+      const edits = [{ rowIndex: 0, changes: { 1: 'C:\\temp' } }];
+      const before = console.previewEdits(id, 0, edits);
+      await client.dispose();
+      assert.deepEqual(console.previewEdits(id, 0, edits), before);
+    });
+
     it('reports lost work and carries on with a new connection', async () => {
       await run("BEGIN; UPDATE nodes SET name = 'draft' WHERE id = 1");
       await client.dispose();
@@ -196,7 +275,33 @@ for (const engine of testDatabases) {
       assert.equal((await run('SELECT * FROM nodes')).results[0].result.rowCount, 3);
     });
 
+    if (engine.name === 'SQLite') {
+      it('edits at once inside a transaction that locks everyone else out', async () => {
+        const started = performance.now();
+        const { id, results } = await run('BEGIN EXCLUSIVE; SELECT id, name FROM nodes; SELECT name, id FROM nodes');
+        assert.ok(performance.now() - started < 1000);
+        assert.ok(results[1].editable && results[2].editable);
+        await console.applyEdits(id, 1, [{ rowIndex: 0, changes: { 1: 'mine' } }]);
+      });
+
+      it('refuses an edit when the rowid has gone to another row', async () => {
+        await run("CREATE TABLE plain (a, b); INSERT INTO plain VALUES (1, 'x'), (1, 'y')");
+        const { id, results } = await run('SELECT rowid, a, b FROM plain');
+        assert.ok(results[0].editable);
+        await setUp(client, "DELETE FROM plain WHERE b = 'y'; INSERT INTO plain VALUES (1, 'z')");
+        const edit = console.applyEdits(id, 0, [{ rowIndex: 1, changes: { 1: 2 } }]);
+        await assert.rejects(edit, /"b" is now z/);
+      });
+    }
+
     if (engine.name === 'MySQL') {
+      it('does not edit rows by a FLOAT key, which results show rounded', async () => {
+        await run('CREATE TABLE sizes (size FLOAT PRIMARY KEY, name TEXT)');
+        await run("INSERT INTO sizes VALUES (123456.79, 'a'), (123457, 'b')");
+        const { results } = await run('SELECT size, name FROM sizes');
+        assert.equal(results[0].editable, undefined);
+      });
+
       it('does not fetch rows again from another database', async () => {
         const { id } = await run(`USE information_schema; SELECT 1 FROM TABLES; USE ${'`'}${database.schema}${'`'}`, 1);
         await assert.rejects(async () => {
@@ -215,6 +320,15 @@ for (const engine of testDatabases) {
         await assert.rejects(run('SELECT 1'), /Nothing was run: after reconnecting/);
         const { results } = await run('SELECT DATABASE()');
         assert.equal(results[0].result.rows[0][0], database.schema);
+      });
+
+      it('knows which database each query of a script used', async () => {
+        const { results } = await run('SELECT 1; USE information_schema; SELECT 2; use mysql; SELECT 3');
+        assert.deepEqual(
+          results.map((result) => result.useStatement),
+          [undefined, undefined, 'USE information_schema', 'USE information_schema', 'use mysql'],
+        );
+        assert.equal((await run('SELECT 1')).results[0].useStatement, 'use mysql');
       });
 
       it('stays in the chosen database after reconnecting', async () => {

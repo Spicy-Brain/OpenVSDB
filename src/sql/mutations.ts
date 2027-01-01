@@ -1,60 +1,9 @@
-import { ColumnInfo, InsertRowRequest, RawValue, RowKey, RowUpdate, TableInfo } from '../types';
-import { fromScalar } from '../db/valueCodec';
+import { ColumnInfo, InsertRowRequest, RowKey, RowUpdate, TableInfo } from '../types';
+import { BoundStatement, StatementBuilder } from './boundStatement';
+import { comparison, selectedColumn, storedValue } from './columnValues';
 import { SqlDialect, quoteIdentifier, quoteQualifiedIdentifier } from './identifier';
-import { sqlLiteral } from './literals';
 
-/**
- * A statement with its parameters still separate. `chunks` surround the
- * parameters, so the same object yields the bound SQL that is executed and the
- * literal SQL shown in the preview, and the two cannot drift apart.
- */
-export class BoundStatement {
-  constructor(
-    private readonly chunks: string[],
-    readonly params: RawValue[],
-  ) {}
-
-  get sql(): string {
-    return this.chunks.join('?');
-  }
-
-  toLiteralSql(dialect: SqlDialect): string {
-    return this.chunks
-      .map((chunk, index) => (index < this.params.length ? chunk + sqlLiteral(this.params[index], dialect) : chunk))
-      .join('');
-  }
-}
-
-class StatementBuilder {
-  private readonly chunks: string[] = [''];
-  private readonly params: RawValue[] = [];
-
-  text(value: string): this {
-    this.chunks[this.chunks.length - 1] += value;
-    return this;
-  }
-
-  param(value: RawValue): this {
-    this.params.push(value);
-    this.chunks.push('');
-    return this;
-  }
-
-  /** `a, b, c`, with `emit` appending each item. */
-  list<T>(items: T[], separator: string, emit: (item: T) => void): this {
-    items.forEach((item, index) => {
-      if (index > 0) {
-        this.text(separator);
-      }
-      emit(item);
-    });
-    return this;
-  }
-
-  build(): BoundStatement {
-    return new BoundStatement(this.chunks, this.params);
-  }
-}
+export { BoundStatement };
 
 /** Columns the grid may write: not computed, not auto-numbered, round-trippable. */
 export function isWritableColumn(column: ColumnInfo): boolean {
@@ -62,7 +11,7 @@ export function isWritableColumn(column: ColumnInfo): boolean {
 }
 
 export function buildInsert(dialect: SqlDialect, info: TableInfo, request: InsertRowRequest): BoundStatement {
-  const columns = info.columns.filter((column) => isWritableColumn(column) && column.name in request.values);
+  const columns = info.columns.filter((column) => isWritableColumn(column) && Object.hasOwn(request.values, column.name));
   const builder = new StatementBuilder().text(`INSERT INTO ${tableSql(dialect, info)} `);
 
   if (columns.length === 0) {
@@ -72,8 +21,8 @@ export function buildInsert(dialect: SqlDialect, info: TableInfo, request: Inser
   return builder
     .text(`(${columns.map((column) => quoteIdentifier(dialect, column.name)).join(', ')}) VALUES (`)
     .list(columns, ', ', (column) =>
-      builder.param(
-        fromScalar(request.values[column.name], isBytes(column, request.binary)),
+      builder.append(
+        storedValue(dialect, column, request.values[column.name], { bytes: isBytes(column, request.binary) }),
       ),
     )
     .text(')')
@@ -89,9 +38,12 @@ export function buildUpdate(dialect: SqlDialect, info: TableInfo, update: RowUpd
 
   const builder = new StatementBuilder().text(`UPDATE ${tableSql(dialect, info)} SET `);
   builder.list(columns, ', ', (column) => {
-    builder
-      .text(`${quoteIdentifier(dialect, column.name)} = `)
-      .param(fromScalar(update.changes[column.name], isBytes(column, update.binary)));
+    builder.text(`${quoteIdentifier(dialect, column.name)} = `).append(
+      storedValue(dialect, column, update.changes[column.name], {
+        bytes: isBytes(column, update.binary),
+        replaced: update.original[column.name],
+      }),
+    );
   });
   return appendKey(builder, dialect, info, update.key).build();
 }
@@ -100,7 +52,7 @@ export function buildDelete(dialect: SqlDialect, info: TableInfo, key: RowKey): 
   return appendKey(new StatementBuilder().text(`DELETE FROM ${tableSql(dialect, info)}`), dialect, info, key).build();
 }
 
-/** Read the given columns of the addressed row, locking it where supported. */
+/** Read the given columns, if any, of the addressed row, locking it where supported. */
 export function buildRowLookup(
   dialect: SqlDialect,
   info: TableInfo,
@@ -109,7 +61,7 @@ export function buildRowLookup(
   lock: boolean,
 ): BoundStatement {
   const builder = new StatementBuilder().text(
-    `SELECT ${columns.map((column) => quoteIdentifier(dialect, column.name)).join(', ')} FROM ${tableSql(dialect, info)}`,
+    `SELECT ${columns.map((column) => selectedColumn(dialect, info.name, column.name)).join(', ') || '1'} FROM ${tableSql(dialect, info)}`,
   );
   appendKey(builder, dialect, info, key).text(' LIMIT 2');
   if (lock && dialect === 'mysql') {
@@ -119,7 +71,7 @@ export function buildRowLookup(
 }
 
 export function changedColumns(info: TableInfo, update: RowUpdate): ColumnInfo[] {
-  return info.columns.filter((column) => isWritableColumn(column) && column.name in update.changes);
+  return info.columns.filter((column) => isWritableColumn(column) && Object.hasOwn(update.changes, column.name));
 }
 
 /**
@@ -145,9 +97,15 @@ function appendKey(builder: StatementBuilder, dialect: SqlDialect, info: TableIn
     if (value === null || value === undefined) {
       throw new Error(`Cannot modify row: its key column "${name}" has no value.`);
     }
-    builder
-      .text(key.kind === 'rowid' ? `${name} = ` : `${quoteIdentifier(dialect, name)} = `)
-      .param(fromScalar(value, key.binary?.includes(name) ?? false));
+    if (key.kind === 'rowid') {
+      builder.text(`${name} = `).param(value);
+      return;
+    }
+    const column = info.columns.find((item) => item.name === name);
+    if (!column) {
+      throw new Error(`Cannot modify row: its key column "${name}" was not found.`);
+    }
+    builder.append(comparison(dialect, info.name, column, '=', value, { bytes: key.binary?.includes(name) }));
   });
 }
 

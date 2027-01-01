@@ -6,6 +6,11 @@ export function toScalar(value: unknown): Scalar {
     return null;
   }
 
+  // SQLite can store infinities, but JSON cannot say them.
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return String(value);
+  }
+
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return value;
   }
@@ -75,14 +80,9 @@ export function describeRow(
   columns: Array<Pick<ColumnInfo, 'name'>>,
   row: RawValue[],
 ): { values: Record<string, Scalar>; binary: string[] } {
-  const values: Record<string, Scalar> = {};
-  const binary: string[] = [];
-  columns.forEach((column, index) => {
-    const value = row[index] ?? null;
-    values[column.name] = toScalar(value);
-    if (value instanceof Uint8Array) {
-      binary.push(column.name);
-    }
-  });
-  return { values, binary };
+  return {
+    // Assigning would lose a column called __proto__.
+    values: Object.fromEntries(columns.map((column, index) => [column.name, toScalar(row[index])])),
+    binary: columns.filter((_, index) => row[index] instanceof Uint8Array).map((column) => column.name),
+  };
 }

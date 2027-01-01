@@ -1,16 +1,18 @@
 import * as vscode from 'vscode';
 import { confirmOnProduction } from '../confirmProduction';
+import { QueryCancelledError } from '../db/client';
 import { DbClientManager } from '../db/clientManager';
 import { promptAndExportQueryResult } from '../export/exportService';
 import { SqlDialect } from '../sql/identifier';
 import { SqlStatement, classifyStatement, lineAt, toExplain } from '../sql/statements';
 import { QueryHistoryStore } from '../state/queryHistoryStore';
 import { ConnectionMeta, isConnectionReadOnly } from '../types';
-import { QueryPanelRequest } from '../webview/protocol';
+import { QueryPanelEvent, QueryPanelRequest } from '../webview/protocol';
 import { toUserError } from '../userError';
 import { ConsoleRun, ConsoleSession } from './consoleSession';
 import { guardStatements } from './guard';
 import { ResultsPanel, toResultView } from './resultsPanel';
+import { RunRequest } from './runRequest';
 
 export interface ConsoleHost {
   readonly context: vscode.ExtensionContext;
@@ -22,12 +24,9 @@ export interface ConsoleHost {
   revealDocument(uri: vscode.Uri): Promise<void>;
 }
 
-export interface RunRequest {
-  statements: SqlStatement[];
-  /** The text the statements' offsets refer to. */
-  script: string;
-  /** Line of the document on which `script` begins. */
-  firstLine: number;
+interface ShownResults {
+  run: ConsoleRun;
+  error: Extract<QueryPanelEvent, { kind: 'queryResults' }>['error'];
 }
 
 /**
@@ -37,8 +36,13 @@ export interface RunRequest {
 export class SqlConsole implements vscode.Disposable {
   private readonly session: ConsoleSession;
   private panel: ResultsPanel | undefined;
-  private rowLimit: number;
+  /** Chosen in the results panel; the setting applies until then. */
+  private chosenRowLimit: number | undefined;
   private lastRun: RunRequest | undefined;
+  /** What the results panel shows. */
+  private results: ShownResults | undefined;
+  /** Edits in the results panel that are not submitted yet. */
+  private stagedEdits = 0;
   private disposed = false;
 
   constructor(
@@ -46,7 +50,6 @@ export class SqlConsole implements vscode.Disposable {
     private documentUri: vscode.Uri,
     private connectionMeta: ConnectionMeta,
   ) {
-    this.rowLimit = vscode.workspace.getConfiguration('openvsdb').get<number>('query.rowLimit', 1000);
     this.session = new ConsoleSession(
       () => host.clientManager.getClient(connectionMeta.id),
       () => this.stateChanged(),
@@ -77,14 +80,25 @@ export class SqlConsole implements vscode.Disposable {
     return this.session.transactionOpen;
   }
 
+  /** The database chosen with `USE`, if it was. */
+  get database(): string | undefined {
+    return this.session.database;
+  }
+
+  private get rowLimit(): number {
+    return this.chosenRowLimit ?? vscode.workspace.getConfiguration('openvsdb').get<number>('query.rowLimit', 1000);
+  }
+
   /** Run statements after the checks a connection calls for. */
   async run(request: RunRequest): Promise<void> {
     if (this.session.running) {
+      const running = this.lastRun;
       const answer = await vscode.window.showWarningMessage(
         `"${this.name}" is still running a query.`,
-        'Cancel It',
+        'Cancel Query',
       );
-      if (answer) {
+      // The question may be answered when that query is long over and another one runs.
+      if (answer && this.lastRun === running) {
         await this.cancel();
       }
       return;
@@ -99,6 +113,9 @@ export class SqlConsole implements vscode.Disposable {
       void vscode.window.showErrorMessage(verdict.message);
       return;
     }
+    if (!(await this.mayDiscardEdits())) {
+      return;
+    }
     if (verdict.action === 'confirm') {
       const { message: title, details } = verdict;
       if (!(await confirmOnProduction({ title, action: 'Run on Production', details }))) {
@@ -107,35 +124,66 @@ export class SqlConsole implements vscode.Disposable {
     }
 
     this.lastRun = request;
-    const panel = this.openPanel();
+    this.openPanel();
     const startedAt = Date.now();
     let run: ConsoleRun;
     try {
       run = await this.session.run(request.statements, { maxRows: this.rowLimit });
     } catch (error) {
-      panel.post({ kind: 'error', ...toUserError(error) });
+      this.reopenPanel(error instanceof QueryCancelledError);
+      this.panel?.post({ kind: 'error', ...toUserError(error) });
       return;
     }
     await this.recordHistory(request, run, Date.now() - startedAt);
     this.announceLostTransaction(run);
 
-    panel.post({
-      kind: 'queryResults',
-      runId: run.id,
-      results: run.results.map(toResultView),
+    this.reopenPanel(run.error?.cancelled);
+    this.results = {
+      run,
       error: run.error && {
         message: run.error.message,
         sql: run.error.statement.sql.slice(0, 500),
-        line: request.firstLine + lineAt(request.script, run.error.statement.start) - 1,
+        line: lineAt(request.script, run.error.statement.start),
         cancelled: run.error.cancelled,
       },
-    });
+    };
+    this.postResults();
 
     // Uncommitted work is invisible to the grids; they refresh on commit.
     const completed = request.statements.slice(0, run.error?.statementIndex);
     const kinds = completed.map((statement) => classifyStatement(statement.sql, this.dialect).kind);
     if (kinds.includes('ddl') || (kinds.some((kind) => kind !== 'read' && kind !== 'session') && !this.transactionOpen)) {
       this.host.databaseChanged(this.connection.id, kinds.includes('ddl'));
+    }
+  }
+
+  /** A run replaces the results, and with them what was typed into them. */
+  private async mayDiscardEdits(): Promise<boolean> {
+    if (this.stagedEdits === 0) {
+      return true;
+    }
+    const discard = 'Discard and Run';
+    const answer = await vscode.window.showWarningMessage(
+      `Discard ${this.stagedEdits} unsaved change${this.stagedEdits === 1 ? '' : 's'}?`,
+      { modal: true, detail: `They are in the results of "${this.name}", which a new run replaces.` },
+      discard,
+    );
+    return answer === discard;
+  }
+
+  private postResults(): void {
+    if (this.results) {
+      const { run, error } = this.results;
+      this.panel?.post({ kind: 'queryResults', runId: run.id, results: run.results.map(toResultView), error });
+    }
+  }
+
+  /** Edits made in a transaction go back to what they were when it is rolled back. */
+  private postRolledBackEdits(): void {
+    const changed = this.session.takeRolledBackEdits();
+    changed.forEach((cells) => this.panel?.post({ kind: 'editsApplied', ...cells }));
+    if (changed.length > 0) {
+      this.panel?.post({ kind: 'info', message: 'Transaction rolled back.' });
     }
   }
 
@@ -212,17 +260,31 @@ export class SqlConsole implements vscode.Disposable {
       (message) => this.handleMessage(message),
       () => {
         this.panel = undefined;
+        this.stagedEdits = 0;
       },
     );
+    this.results = undefined;
     this.stateChanged();
     return this.panel;
+  }
+
+  /** Closed while a query ran, the panel would leave its outcome unseen. */
+  private reopenPanel(cancelled = false): void {
+    if (!this.panel && !this.disposed && !cancelled) {
+      this.openPanel();
+    }
   }
 
   private async handleMessage(message: QueryPanelRequest): Promise<void> {
     const { requestId } = message;
     switch (message.kind) {
       case 'ready':
+        // Not only the first time: moving the tab to a new window starts it anew.
         this.stateChanged();
+        this.postResults();
+        return;
+      case 'stagedEdits':
+        this.stagedEdits = message.count;
         return;
       case 'cancelQuery':
         return this.cancel();
@@ -233,7 +295,7 @@ export class SqlConsole implements vscode.Disposable {
       case 'rollback':
         return this.finishTransaction('ROLLBACK');
       case 'setRowLimit':
-        this.rowLimit = Math.max(1, Math.trunc(message.rowLimit) || 1000);
+        this.chosenRowLimit = Math.max(1, Math.trunc(message.rowLimit) || 1000);
         this.stateChanged();
         return;
       case 'showSource':
@@ -258,8 +320,12 @@ export class SqlConsole implements vscode.Disposable {
 
       case 'exportResult': {
         const { result, sql } = this.session.resultOf(message.runId, message.resultIndex);
-        const outcome = await promptAndExportQueryResult(this.dialect, result, sql, () =>
-          this.session.streamAgain(message.runId, message.resultIndex),
+        const outcome = await promptAndExportQueryResult(
+          this.dialect,
+          result,
+          sql,
+          () => this.session.streamAgain(message.runId, message.resultIndex),
+          () => this.session.cancel(),
         );
         if (outcome) {
           this.panel?.post({ kind: 'info', message: outcome, requestId });
@@ -284,6 +350,7 @@ export class SqlConsole implements vscode.Disposable {
       running: this.session.running,
       transactionOpen: this.session.transactionOpen,
     });
+    this.postRolledBackEdits();
     this.host.consoleStateChanged();
     if (!this.session.running) {
       this.announceLostTransaction();
@@ -291,8 +358,8 @@ export class SqlConsole implements vscode.Disposable {
   }
 
   private announceLostTransaction(run?: ConsoleRun): void {
-    // Cancelling says what became of the transaction by itself.
-    if (this.session.takeLostTransaction() && !run?.error?.cancelled) {
+    // Cancelling says what became of the transaction by itself, in the results panel.
+    if (this.session.takeLostTransaction() && !(this.panel && run?.error?.cancelled)) {
       void vscode.window.showWarningMessage(
         `The connection of "${this.name}" was closed with a transaction open. Its uncommitted changes were rolled back.`,
       );
@@ -301,15 +368,18 @@ export class SqlConsole implements vscode.Disposable {
 
   private async recordHistory(request: RunRequest, run: ConsoleRun, durationMs: number): Promise<void> {
     try {
-      await this.host.history.record({
-        connectionId: this.connection.id,
-        connectionName: this.connection.name,
-        sql: request.statements.map((statement) => statement.sql).join(';\n'),
-        runAt: new Date().toISOString(),
-        durationMs,
-        ok: run.error === undefined,
-        error: run.error?.message,
-      });
+      await this.host.history.record(
+        {
+          connectionId: this.connection.id,
+          connectionName: this.connection.name,
+          sql: request.statements.map((statement) => statement.sql).join(';\n'),
+          runAt: new Date().toISOString(),
+          durationMs,
+          ok: run.error === undefined,
+          error: run.error?.message,
+        },
+        this.dialect,
+      );
     } catch {
       // History is best-effort; never let it break a query run.
     }

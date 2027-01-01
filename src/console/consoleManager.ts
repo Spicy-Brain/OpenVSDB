@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { DbClientManager } from '../db/clientManager';
-import { SqlStatement, splitStatements, statementAt, toExplain } from '../sql/statements';
+import { SqlStatement, splitStatements, toExplain } from '../sql/statements';
 import { ConnectionStore } from '../state/connectionStore';
 import { QueryHistoryStore } from '../state/queryHistoryStore';
 import { SchemaCache } from '../state/schemaCache';
@@ -8,19 +8,29 @@ import { ConnectionMeta, isConnectionReadOnly } from '../types';
 import { toUserError } from '../userError';
 import { SqlCompletionProvider, defaultSchemaOf } from './completionProvider';
 import { DocumentBindings } from './documentBindings';
-import { ConsoleHost, RunRequest, SqlConsole } from './sqlConsole';
+import { RunRequest, buildRunRequest } from './runRequest';
+import { SaveAsTracker } from './saveAsTracker';
+import { ConsoleHost, SqlConsole } from './sqlConsole';
 
 /** Past these sizes a document is a dump, and a lens per statement is noise. */
 const LENS_MAX_LENGTH = 500_000;
 const LENS_MAX_STATEMENTS = 300;
-/** How long after a tab closes its content may reappear under a new name. */
+/** A tab closes just before VS Code tells that its file was renamed. */
 const RENAME_GRACE_MS = 400;
+/** Every document; without a scheme VS Code warns that one is missing. */
+const SQL_DOCUMENTS: vscode.DocumentSelector = { language: 'sql', scheme: '*' };
 
 /** Arguments of the statement lenses. */
 interface StatementTarget {
   uri: string;
   offset: number;
 }
+
+/**
+ * What a run command is given: by a lens its statement, by the menus of an
+ * editor the URI of its document, and by a key or the palette nothing.
+ */
+type RunArgument = StatementTarget | vscode.Uri | undefined;
 
 /**
  * Runs `.sql` editors on database connections. A document is bound to one
@@ -30,6 +40,7 @@ interface StatementTarget {
 export class ConsoleManager implements vscode.Disposable, ConsoleHost {
   private readonly consoles = new Map<string, SqlConsole>();
   private readonly bindings: DocumentBindings;
+  private readonly savedAs = new SaveAsTracker<vscode.Uri>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly lensesChanged = new vscode.EventEmitter<void>();
   private readonly databaseChangedEmitter = new vscode.EventEmitter<{
@@ -50,7 +61,7 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
     readonly history: QueryHistoryStore,
     private readonly schemaCache: SchemaCache,
   ) {
-    this.bindings = new DocumentBindings(context.workspaceState, (uri) => isOpenInTab(uri));
+    this.bindings = new DocumentBindings(context.workspaceState, (uri) => findDocument(uri)?.getText());
     this.connectionItem.name = 'OpenVSDB Connection';
     this.connectionItem.command = 'dbExplorer.bindSqlDocument';
     this.transactionItem.name = 'OpenVSDB Transaction';
@@ -73,36 +84,48 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
       this.transactionItem,
       this.lensesChanged,
       this.databaseChangedEmitter,
-      command('dbExplorer.newQuery', (connectionId?: string) => this.newQuery(connectionId)),
+      // The menu of the view passes something of its own.
+      command('dbExplorer.newQuery', (connectionId?: unknown) =>
+        this.newQuery(typeof connectionId === 'string' ? connectionId : undefined),
+      ),
       command('dbExplorer.bindSqlDocument', () => this.bindActiveDocument()),
-      command('dbExplorer.runSqlDocument', () => this.runActive('document')),
-      command('dbExplorer.runSqlStatement', (target?: StatementTarget) => this.runActive('statement', target)),
-      command('dbExplorer.explainSqlStatement', (target?: StatementTarget) => this.runActive('explain', target)),
-      command('dbExplorer.cancelQuery', async () => (await this.pick('running'))?.cancel()),
-      command('dbExplorer.commitTransaction', async () => (await this.pick('transactionOpen'))?.finishTransaction('COMMIT')),
-      command('dbExplorer.rollbackTransaction', async () =>
-        (await this.pick('transactionOpen'))?.finishTransaction('ROLLBACK'),
+      command('dbExplorer.runSqlDocument', (from: RunArgument) => this.runFrom('document', from)),
+      command('dbExplorer.runSqlStatement', (from: RunArgument) => this.runFrom('statement', from)),
+      command('dbExplorer.explainSqlStatement', (from: RunArgument) => this.runFrom('explain', from)),
+      command('dbExplorer.cancelQuery', async (from?: vscode.Uri) => (await this.pick('running', from))?.cancel()),
+      command('dbExplorer.commitTransaction', async (from?: vscode.Uri) =>
+        (await this.pick('transactionOpen', from))?.finishTransaction('COMMIT'),
+      ),
+      command('dbExplorer.rollbackTransaction', async (from?: vscode.Uri) =>
+        (await this.pick('transactionOpen', from))?.finishTransaction('ROLLBACK'),
       ),
       command('dbExplorer.showOpenTransactions', () => this.showOpenTransactions()),
       command('dbExplorer.queryHistory', () => this.pickHistory()),
-      vscode.languages.registerCodeLensProvider(
-        { language: 'sql' },
-        {
-          onDidChangeCodeLenses: this.lensesChanged.event,
-          provideCodeLenses: (document) => this.codeLenses(document),
-        },
-      ),
+      vscode.languages.registerCodeLensProvider(SQL_DOCUMENTS, {
+        onDidChangeCodeLenses: this.lensesChanged.event,
+        provideCodeLenses: (document) => this.codeLenses(document),
+      }),
       vscode.languages.registerCompletionItemProvider(
-        { language: 'sql' },
-        new SqlCompletionProvider(schemaCache, (document) => this.connectionOf(document.uri)),
+        SQL_DOCUMENTS,
+        new SqlCompletionProvider(
+          schemaCache,
+          (document) => this.connectionOf(document.uri),
+          (document) => this.consoles.get(document.uri.toString())?.database,
+        ),
         ...SqlCompletionProvider.triggerCharacters,
       ),
       vscode.window.onDidChangeActiveTextEditor(() => void this.updateStatus()),
       vscode.workspace.onDidOpenTextDocument((document) => {
-        this.rememberText(document);
+        this.bindings.documentOpened(document.uri, document.getText());
         void this.updateStatus();
       }),
-      vscode.workspace.onDidChangeTextDocument(({ document }) => this.rememberText(document)),
+      vscode.workspace.onDidChangeTextDocument(({ document }) => this.bindings.textChanged(document.uri)),
+      vscode.workspace.onWillSaveTextDocument(({ document }) =>
+        this.savedAs.willSave(document.uri, document.getText(), this.boundTexts()),
+      ),
+      vscode.workspace.onDidSaveTextDocument((document) =>
+        this.savedAs.didSave(document.uri, document.getText(), this.boundTexts()),
+      ),
       vscode.workspace.onDidRenameFiles(({ files }) => {
         this.filesRenamed(files).catch((error) => {
           void vscode.window.showErrorMessage(toUserError(error).message);
@@ -123,7 +146,9 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
         }
       }),
     );
-    vscode.workspace.textDocuments.forEach((document) => this.rememberText(document));
+    vscode.workspace.textDocuments.forEach((document) =>
+      this.bindings.documentOpened(document.uri, document.getText()),
+    );
     void this.updateStatus();
   }
 
@@ -144,7 +169,6 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
     const document = await vscode.workspace.openTextDocument({ language: 'sql', content: sql });
     // Bound before it is shown, so it never appears without its connection.
     await this.bindings.set(document.uri, connection.id);
-    this.rememberText(document);
     await vscode.window.showTextDocument(document);
     await this.updateStatus();
     this.warm(connection);
@@ -188,15 +212,15 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
 
   dispose(): void {
     [...this.consoles.values()].forEach((item) => this.close(item));
+    this.bindings.dispose();
     vscode.Disposable.from(...this.disposables).dispose();
   }
 
   // --- running -------------------------------------------------------------
 
-  private async runActive(what: 'document' | 'statement' | 'explain', target?: StatementTarget): Promise<void> {
-    const editor = target?.uri
-      ? vscode.window.visibleTextEditors.find((item) => item.document.uri.toString() === target.uri)
-      : vscode.window.activeTextEditor;
+  private async runFrom(what: 'document' | 'statement' | 'explain', from: RunArgument): Promise<void> {
+    const lens = isStatementTarget(from) ? from : undefined;
+    const editor = editorOf(lens ? lens.uri : from?.toString());
     if (editor?.document.languageId !== 'sql') {
       void vscode.window.showInformationMessage('Open a SQL document to run it with OpenVSDB.');
       return;
@@ -208,34 +232,42 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
       return;
     }
 
-    const request = this.requestFor(editor, connection, what, target);
+    const request = this.requestFor(editor, connection, what === 'document' ? what : 'statement', lens);
     if (request.statements.length === 0) {
-      void vscode.window.showInformationMessage('There is no SQL statement to run here.');
+      void vscode.window.showInformationMessage(
+        what === 'document' || lens ? 'There is no SQL statement to run here.' : 'No statement at the cursor.',
+      );
       return;
     }
     const sqlConsole = this.consoleFor(document, connection);
     await (what === 'explain' ? sqlConsole.explain(request) : sqlConsole.run(request));
-    this.warm(connection);
+    // Disconnecting ends a run, too, and must not be undone by this.
+    if (this.clientManager.hasClient(connection.id)) {
+      this.warm(connection);
+    }
   }
 
   private requestFor(
-    { document, selection }: vscode.TextEditor,
+    { document, selection, selections }: vscode.TextEditor,
     connection: ConnectionMeta,
-    what: 'document' | 'statement' | 'explain',
-    target?: StatementTarget,
+    what: 'document' | 'statement',
+    lens?: StatementTarget,
   ): RunRequest {
-    if (!target && !selection.isEmpty) {
-      const script = document.getText(selection);
-      const statements = splitStatements(script, connection.type);
-      return { script, statements, firstLine: selection.start.line + 1 };
-    }
-    const all = this.statementsOf(document, connection);
-    const script = document.getText();
-    if (what === 'document') {
-      return { script, statements: all, firstLine: 1 };
-    }
-    const statement = statementAt(all, target?.offset ?? document.offsetAt(selection.active));
-    return { script, statements: statement ? [statement] : [], firstLine: 1 };
+    return buildRunRequest(
+      document.getText(),
+      this.statementsOf(document, connection),
+      connection.type,
+      what,
+      lens
+        ? { lens: lens.offset }
+        : {
+            selections: selections.map(({ start, end }) => ({
+              start: document.offsetAt(start),
+              end: document.offsetAt(end),
+            })),
+            cursor: document.offsetAt(selection.active),
+          },
+    );
   }
 
   private statementsOf(document: vscode.TextDocument, connection: ConnectionMeta): SqlStatement[] {
@@ -277,23 +309,11 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
 
   // --- closing and renaming ------------------------------------------------
 
-  /** Text of the bound documents, still available once one is closed. */
-  private readonly lastTexts = new Map<string, () => string>();
-
-  private rememberText(document: vscode.TextDocument): void {
-    if (this.bindings.get(document.uri) === undefined) {
-      return;
-    }
-    let read = () => document.getText();
-    if (document.uri.scheme === 'untitled') {
-      // Saving one empties it just before its tab closes.
-      const text = document.getText();
-      if (!text.trim()) {
-        return;
-      }
-      read = () => text;
-    }
-    this.lastTexts.set(document.uri.toString(), read);
+  /** The open documents that have a connection. */
+  private boundTexts(): Array<{ uri: vscode.Uri; text: string }> {
+    return vscode.workspace.textDocuments
+      .filter(({ uri }) => this.bindings.get(uri) !== undefined)
+      .map((document) => ({ uri: document.uri, text: document.getText() }));
   }
 
   /** Files, or folders with files in them, got another path. */
@@ -311,29 +331,23 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
     await this.updateStatus();
   }
 
-  /** The document lives on under another name; so do its connection and session. */
   private async move(from: vscode.Uri, to: vscode.Uri): Promise<void> {
     const connectionId = this.bindings.get(from);
-    if (connectionId === undefined) {
-      return;
+    if (connectionId !== undefined) {
+      await this.bindings.delete(from);
+      await this.handOver(from, to, connectionId);
     }
-    const sqlConsole = this.consoles.get(from.toString());
-    this.consoles.delete(from.toString());
-    this.lastTexts.delete(from.toString());
-    await this.bindings.delete(from);
-    await this.settleIn(to, connectionId, sqlConsole);
   }
 
-  private async settleIn(uri: vscode.Uri, connectionId: string, sqlConsole: SqlConsole | undefined): Promise<void> {
+  /** The document lives on under another name; so do its connection and session. */
+  private async handOver(from: vscode.Uri, to: vscode.Uri, connectionId: string): Promise<void> {
+    const sqlConsole = this.consoles.get(from.toString());
     if (sqlConsole) {
-      this.consoles.set(uri.toString(), sqlConsole);
-      sqlConsole.moveTo(uri);
+      this.consoles.delete(from.toString());
+      this.consoles.set(to.toString(), sqlConsole);
+      sqlConsole.moveTo(to);
     }
-    await this.bindings.set(uri, connectionId);
-    const document = findDocument(uri);
-    if (document) {
-      this.rememberText(document);
-    }
+    await this.bindings.set(to, connectionId);
     await this.updateStatus();
   }
 
@@ -342,24 +356,23 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
    * free at once, and the next `Untitled-1` must find nothing of this one.
    */
   private async untitledClosed(uri: vscode.Uri): Promise<void> {
-    const key = uri.toString();
     const connectionId = this.bindings.get(uri);
     if (connectionId === undefined) {
       return;
     }
-    const sqlConsole = this.consoles.get(key);
-    const text = this.lastTexts.get(key)?.();
-    this.consoles.delete(key);
-    this.lastTexts.delete(key);
-    await this.bindings.delete(uri);
-
-    const saved = await this.findRenamed(uri, connectionId, text);
-    if (saved) {
-      await this.settleIn(saved.uri, connectionId, sqlConsole);
+    const file = this.savedAsFree(uri, connectionId);
+    if (file) {
+      await Promise.all([this.bindings.delete(uri), this.handOver(uri, file, connectionId)]);
+      // Saved because its tab was being closed, the file does not open.
+      await this.closeUnlessOpen(file, connectionId);
       return;
     }
+
+    const sqlConsole = this.consoles.get(uri.toString());
+    this.consoles.delete(uri.toString());
+    await this.bindings.delete(uri);
     if (sqlConsole) {
-      await this.settleTransaction(sqlConsole, `"${sqlConsole.name}" was closed with a transaction open.`);
+      await this.settleBeforeClosing(sqlConsole);
       this.close(sqlConsole);
     }
     await this.updateStatus();
@@ -367,25 +380,28 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
 
   /** The tab of a file is gone. The file keeps its connection for next time. */
   private async fileClosed(uri: vscode.Uri): Promise<void> {
-    const key = uri.toString();
     const connectionId = this.bindings.get(uri);
     if (connectionId === undefined) {
       return;
     }
-    const renamed = await this.findRenamed(uri, connectionId, this.lastTexts.get(key)?.());
+    const copy = this.savedAsFree(uri, connectionId);
+    if (copy) {
+      await this.handOver(uri, copy, connectionId);
+      return;
+    }
+    await this.closeUnlessOpen(uri, connectionId);
+  }
+
+  private async closeUnlessOpen(uri: vscode.Uri, connectionId: string): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, RENAME_GRACE_MS));
     // Moved to another editor group, or already taken care of as a rename.
     if (isOpenInTab(uri) || this.bindings.get(uri) !== connectionId) {
       return;
     }
-    if (renamed) {
-      await this.move(uri, renamed.uri);
-      return;
-    }
 
-    this.lastTexts.delete(key);
-    const sqlConsole = this.consoles.get(key);
+    const sqlConsole = this.consoles.get(uri.toString());
     if (sqlConsole) {
-      await this.settleTransaction(sqlConsole, `"${sqlConsole.name}" was closed with a transaction open.`);
+      await this.settleBeforeClosing(sqlConsole);
       // It may have been opened again while the question was on screen.
       if (!isOpenInTab(uri)) {
         this.close(sqlConsole);
@@ -395,56 +411,23 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
   }
 
   /**
-   * Saving an untitled document, or renaming a file, closes one tab and opens
-   * another. Finds the document that took over, if one did.
+   * The file that a closing document was saved as. Not if that has a connection
+   * of its own, unless both agree on it anyway.
    */
-  private async findRenamed(
-    from: vscode.Uri,
-    connectionId: string,
-    text: string | undefined,
-  ): Promise<vscode.TextDocument | undefined> {
-    const openBefore = new Set(vscode.workspace.textDocuments.map((document) => document.uri.toString()));
-    await new Promise((resolve) => setTimeout(resolve, RENAME_GRACE_MS));
-    if (!text?.trim()) {
-      return undefined;
-    }
-
-    const active = vscode.window.activeTextEditor?.document;
-    // A file with a connection of its own was not named just now, unless it was
-    // overwritten and both agree on the connection anyway.
-    const isFree = (uri: vscode.Uri) => {
-      const bound = this.bindings.get(uri);
-      return bound === undefined || (bound === connectionId && !this.consoles.has(uri.toString()));
-    };
-    return vscode.workspace.textDocuments.find(
-      (document) =>
-        document.uri.scheme !== 'untitled' &&
-        document.uri.toString() !== from.toString() &&
-        (!openBefore.has(document.uri.toString()) || document === active) &&
-        isFree(document.uri) &&
-        isOpenInTab(document.uri) &&
-        // Saving may add a final newline or trim spaces.
-        document.getText().replace(/\s+/g, ' ').trim() === text.replace(/\s+/g, ' ').trim(),
-    );
+  private savedAsFree(closed: vscode.Uri, connectionId: string): vscode.Uri | undefined {
+    const file = this.savedAs.targetOf(closed);
+    const bound = file && this.bindings.get(file);
+    return bound === undefined || (bound === connectionId && !this.consoles.has(String(file))) ? file : undefined;
   }
 
-  /** Ask what to do with uncommitted work before its console goes away. */
-  private async settleTransaction(sqlConsole: SqlConsole, message: string): Promise<void> {
+  private async settleBeforeClosing(sqlConsole: SqlConsole): Promise<void> {
     await sqlConsole.cancel();
-    if (!sqlConsole.transactionOpen) {
-      return;
+    if (sqlConsole.transactionOpen) {
+      const action = await askAboutTransaction(sqlConsole, `"${sqlConsole.name}" was closed with a transaction open.`, {
+        closed: true,
+      });
+      await sqlConsole.finishTransaction(action ?? 'ROLLBACK');
     }
-    const answer = await vscode.window.showWarningMessage(
-      message,
-      {
-        modal: true,
-        detail: `Its changes on "${sqlConsole.connection.name}" are not saved yet.`,
-      },
-      { title: 'Commit' },
-      // Takes the place of "Cancel", which would not say what happens.
-      { title: 'Roll Back', isCloseAffordance: true },
-    );
-    await sqlConsole.finishTransaction(answer?.title === 'Commit' ? 'COMMIT' : 'ROLLBACK');
   }
 
   // --- binding -------------------------------------------------------------
@@ -471,11 +454,17 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
 
     const sqlConsole = this.consoles.get(document.uri.toString());
     if (sqlConsole && sqlConsole.connection.id !== connection.id) {
-      await this.settleTransaction(sqlConsole, `"${sqlConsole.name}" has a transaction open.`);
+      if (sqlConsole.transactionOpen) {
+        const action = await askAboutTransaction(sqlConsole, `"${sqlConsole.name}" has a transaction open.`);
+        if (!action) {
+          return undefined;
+        }
+        await sqlConsole.cancel();
+        await sqlConsole.finishTransaction(action);
+      }
       this.close(sqlConsole);
     }
     await this.bindings.set(document.uri, connection.id);
-    this.rememberText(document);
     this.parsed.delete(document);
     await this.updateStatus();
     this.warm(connection);
@@ -496,7 +485,7 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
     const picked = await vscode.window.showQuickPick(
       connections.map((connection) => ({
         label: `$(${connection.type === 'mysql' ? 'server' : 'database'}) ${connection.name}`,
-        description: [connection.environment, isConnectionReadOnly(connection) && 'read-only']
+        description: [environmentName(connection), isConnectionReadOnly(connection) && 'read-only']
           .filter(Boolean)
           .join(' · '),
         detail:
@@ -628,12 +617,19 @@ export class ConsoleManager implements vscode.Disposable, ConsoleHost {
     return lenses;
   }
 
-  /** The console a command is meant for: the active one, or the only match. */
-  private async pick(state: 'running' | 'transactionOpen'): Promise<SqlConsole | undefined> {
-    const uri = vscode.window.activeTextEditor?.document.uri.toString();
-    const active = uri === undefined ? undefined : this.consoles.get(uri);
-    if (active?.[state]) {
-      return active;
+  /** The console a command is meant for: that of `from`, or the active one, or the only match. */
+  private async pick(state: 'running' | 'transactionOpen', from?: vscode.Uri): Promise<SqlConsole | undefined> {
+    const uri = (from ?? vscode.window.activeTextEditor?.document.uri)?.toString();
+    const wanted = uri === undefined ? undefined : this.consoles.get(uri);
+    if (wanted?.[state]) {
+      return wanted;
+    }
+    if (from) {
+      const name = from.path.split('/').pop();
+      void vscode.window.showInformationMessage(
+        state === 'running' ? `No query of "${name}" is running.` : `"${name}" has no transaction open.`,
+      );
+      return undefined;
     }
     const matches = [...this.consoles.values()].filter((item) => item[state]);
     if (matches.length === 0) {
@@ -719,8 +715,52 @@ function isOpenInTab(uri: vscode.Uri | string): boolean {
   );
 }
 
-function findDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
-  return vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString());
+function findDocument(uri: string): vscode.TextDocument | undefined {
+  return vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri);
+}
+
+/** The editor of a document, and of two the active one, whose selection counts. */
+function editorOf(uri: string | undefined): vscode.TextEditor | undefined {
+  const active = vscode.window.activeTextEditor;
+  return uri === undefined || active?.document.uri.toString() === uri
+    ? active
+    : vscode.window.visibleTextEditors.find(({ document }) => document.uri.toString() === uri);
+}
+
+function isStatementTarget(value: RunArgument): value is StatementTarget {
+  return value !== undefined && 'offset' in value;
+}
+
+function environmentName({ environment }: ConnectionMeta): string | undefined {
+  return environment === 'prod' ? 'production' : environment;
+}
+
+/**
+ * What to do with uncommitted work that is about to lose its session. Undefined
+ * when the question was dismissed, which is not offered once it is `closed`.
+ */
+async function askAboutTransaction(
+  { connection }: SqlConsole,
+  message: string,
+  { closed = false } = {},
+): Promise<'COMMIT' | 'ROLLBACK' | undefined> {
+  const production = connection.environment === 'prod';
+  const commit = { title: production ? 'Commit on PRODUCTION' : 'Commit' };
+  // Instead of a "Cancel", which would not say what happens. Not on production:
+  // VS Code moves this one to the end, and Enter would commit.
+  const rollBack = { title: 'Roll Back', isCloseAffordance: closed && !production };
+  const answer = await vscode.window.showWarningMessage(
+    message,
+    {
+      modal: true,
+      detail: production
+        ? `Its changes on PRODUCTION "${connection.name}" are not saved yet${closed ? ', and are rolled back unless you commit them' : ''}.`
+        : `Its changes on "${connection.name}" are not saved yet.`,
+    },
+    // Enter takes the first.
+    ...(production ? [rollBack, commit] : [commit, rollBack]),
+  );
+  return answer && (answer === commit ? 'COMMIT' : 'ROLLBACK');
 }
 
 function formatAge(iso: string): string {

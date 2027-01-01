@@ -1,5 +1,8 @@
 import '@vscode/codicons/dist/codicon.css';
+import { applyEnvironment, createStatusBar } from './shared.js';
+import { losesPassword, passwordHint, sshSecretHint } from './secretHints';
 import { getVsCodeApi } from './vscodeApi.js';
+import { combine } from '@atlaskit/pragmatic-drag-and-drop/combine';
 import {
   draggable,
   dropTargetForElements,
@@ -14,29 +17,36 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
   const persisted = vscode.getState() || {};
 
   const state = {
-    connections: [],
     tree: [],
     folders: [],
     // Databases found in .env files that have no connection yet.
     suggestions: [],
-    selectedObject: persisted.selectedObject || null,
+    /** The table opened last; see `objectKey`. */
+    selectedKey: persisted.selectedKey,
     filterTerm: persisted.filterTerm || '',
     collapsedSchemas: new Set(persisted.collapsedSchemas || []),
     collapsedFolders: new Set(persisted.collapsedFolders || []),
     // Per-connection table search terms, keyed by connectionId.
     connectionSearch: persisted.connectionSearch || {},
-    connectionForm: {
-      visible: false,
-      mode: 'add',
+    form: {
       editingId: undefined,
+      /** The MySQL connection as it was saved, which its stored secrets are for. */
+      saved: undefined,
+      askedForPassword: false,
       // Whether the read-only box still follows the environment.
       readOnlyFollows: true,
+      /** Something was typed that closing the form would lose. */
+      changed: false,
+      warned: false,
+      /** Ids of the requests that wait for an answer. Other answers are not for this form. */
+      saving: undefined,
+      testing: undefined,
     },
   };
 
   function persistUiState() {
     vscode.setState({
-      selectedObject: state.selectedObject,
+      selectedKey: state.selectedKey,
       filterTerm: state.filterTerm,
       collapsedSchemas: [...state.collapsedSchemas],
       collapsedFolders: [...state.collapsedFolders],
@@ -50,71 +60,81 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     Object.keys(state.connectionSearch).filter((id) => state.connectionSearch[id]),
   );
 
-  // Focus is lost when the tree re-renders on each search keystroke; this asks
-  // the next render to restore it to the given connection's search input.
-  let pendingSearchFocus = null;
-
   function schemaKey(connectionId, schemaName) {
     return `${connectionId}::${schemaName}`;
   }
 
-  let requestCounter = 0;
+  function objectKey(connectionId, schemaName, object) {
+    return JSON.stringify([connectionId, schemaName, object.type, object.name]);
+  }
 
-  // Drag-and-drop registrations for the current render. renderConnectionTree()
-  // rebuilds the DOM wholesale, so these are torn down and re-created each pass
-  // to keep pragmatic-drag-and-drop's registry from retaining detached nodes.
-  let connectionDragCleanups = [];
+  let requestCounter = 0;
 
   const app = document.getElementById('app');
   app.innerHTML = `
-    <div class="root explorerRoot">
-      <div class="modal" id="connectionFormPanel" hidden>
-        <div class="modalContent">
+    <div class="root">
+      <div class="treeControls">
+        <div class="searchBox">
+          <i class="codicon codicon-search" aria-hidden="true"></i>
+          <input id="objectFilter" placeholder="Filter tables and views" aria-label="Filter tables and views" />
+        </div>
+        <button id="btnNewFolder" class="iconBtn" title="New folder" aria-label="New folder"><i class="codicon codicon-new-folder" aria-hidden="true"></i></button>
+      </div>
+      <div id="suggestions" class="tree" hidden></div>
+      <div id="connectionTree" class="tree"></div>
+
+      <div class="statusLine">
+        <div id="statusBar" class="status" role="status"></div>
+        <button id="btnDismissStatus" class="iconBtn" title="Dismiss" aria-label="Dismiss message"><i class="codicon codicon-close" aria-hidden="true"></i></button>
+      </div>
+    </div>
+
+    <div id="menu" class="menu" role="menu" popover></div>
+
+    <dialog id="connectionFormPanel" class="modalDialog" aria-labelledby="connectionFormTitle">
+      <form id="connectionForm" class="dialogBody">
         <div class="panelHeader">
-          <h2 id="connectionFormTitle">Add connection</h2>
-          <button id="btnCancelConnectionForm" class="secondary">Close</button>
+          <h1 id="connectionFormTitle"></h1>
+          <button type="button" id="btnCancelConnectionForm" class="iconBtn" title="Close" aria-label="Close"><i class="codicon codicon-close" aria-hidden="true"></i></button>
         </div>
 
-        <form id="connectionForm" class="fieldStack">
+        <div class="fieldStack">
           <div class="formGrid">
+            <label>Name
+              <input id="connectionName" required />
+            </label>
             <label>Type
               <select id="connectionType">
                 <option value="sqlite">SQLite</option>
                 <option value="mysql">MySQL</option>
               </select>
             </label>
-            <label>Name
-              <input id="connectionName" required />
-            </label>
             <label>Environment
-              <div class="inlineInput envSelectRow">
-                <select id="connectionEnvironment">
-                  <option value="">None</option>
-                  <option value="local">Local (green)</option>
-                  <option value="staging">Staging (amber)</option>
-                  <option value="prod">Production (red)</option>
-                </select>
-                <span id="envPreview" class="envBadge" hidden></span>
-              </div>
+              <select id="connectionEnvironment">
+                <option value="">None</option>
+                <option value="local">Local</option>
+                <option value="staging">Staging</option>
+                <option value="prod">Production</option>
+              </select>
             </label>
             <label class="checkboxField" title="The database refuses every change made through this connection.">
               <input id="connectionReadOnly" type="checkbox" /> Read-only
             </label>
           </div>
 
-          <div id="sqliteFields" class="fieldStack">
-            <label>SQLite File
+          <fieldset id="sqliteFields" class="fieldStack">
+            <label>SQLite file
               <div class="inlineInput">
                 <input id="sqliteFilePath" placeholder="/path/to/database.sqlite" />
                 <button type="button" id="btnBrowseSqlite" class="secondary">Browse</button>
               </div>
             </label>
-          </div>
+          </fieldset>
 
-          <div id="mysqlFields" class="fieldStack" hidden>
+          <fieldset id="mysqlFields" class="fieldStack">
             <div class="formGrid">
               <label>Host
-                <input id="mysqlHost" placeholder="127.0.0.1" />
+                <input id="mysqlHost" placeholder="127.0.0.1" value="127.0.0.1" />
               </label>
               <label>Port
                 <input id="mysqlPort" type="number" min="1" max="65535" value="3306" />
@@ -122,9 +142,14 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
               <label>User
                 <input id="mysqlUser" placeholder="root" />
               </label>
-              <label>Password
-                <input id="mysqlPassword" type="password" autocomplete="off" />
-              </label>
+              <div class="fieldStack">
+                <label>Password
+                  <input id="mysqlPassword" type="password" autocomplete="off" />
+                </label>
+                <label class="checkboxField" id="clearPasswordWrap">
+                  <input id="mysqlClearPassword" type="checkbox" /> Clear stored password
+                </label>
+              </div>
               <label>Database
                 <input id="mysqlDatabase" placeholder="app_db" />
               </label>
@@ -133,48 +158,50 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
             <label class="checkboxField" title="Sends the password as clear text over the (ideally TLS-secured) connection — required by LDAP/PAM-backed MySQL servers, and by MySQL 8 logins to a remote server without SSL.">
               <input id="mysqlAllowClearText" type="checkbox" /> Allow cleartext authentication
             </label>
-            <div id="clearTextWarning" class="warning" hidden>Without SSL or an SSH tunnel, the password travels unencrypted and anyone on the network can read it.</div>
+            <div id="clearTextWarning" class="warning">Without SSL or an SSH tunnel, the password travels unencrypted and anyone on the network can read it.</div>
 
-            <details class="formDetails">
+            <details id="sslSection" class="formDetails">
               <summary>SSL (optional)</summary>
-              <div class="formGrid">
+              <div class="fieldStack">
                 <label class="checkboxField">
                   <input id="mysqlSslEnabled" type="checkbox" /> Enable SSL
                 </label>
                 <label class="checkboxField">
-                  <input id="mysqlSslRejectUnauthorized" type="checkbox" checked /> Reject Unauthorized
+                  <input id="mysqlSslRejectUnauthorized" type="checkbox" checked /> Verify certificate
                 </label>
                 <label class="checkboxField" title="Refuses a valid certificate that belongs to another server. The certificates MySQL generates for itself carry no server name, so turn this off for them.">
                   <input id="mysqlSslVerifyServerName" type="checkbox" checked /> Check server name
                 </label>
-                <label>CA path
-                  <input id="mysqlSslCaPath" placeholder="/path/to/ca.pem" />
-                </label>
-                <label>Cert path
-                  <input id="mysqlSslCertPath" placeholder="/path/to/client-cert.pem" />
-                </label>
-                <label>Key path
-                  <input id="mysqlSslKeyPath" placeholder="/path/to/client-key.pem" />
-                </label>
-                <label>Server Name
-                  <input id="mysqlSslServerName" placeholder="db.example.com" />
-                </label>
+                <div class="formGrid">
+                  <label>CA path
+                    <input id="mysqlSslCaPath" placeholder="/path/to/ca.pem" />
+                  </label>
+                  <label>Certificate path
+                    <input id="mysqlSslCertPath" placeholder="/path/to/client-cert.pem" />
+                  </label>
+                  <label>Key path
+                    <input id="mysqlSslKeyPath" placeholder="/path/to/client-key.pem" />
+                  </label>
+                  <label>Server name
+                    <input id="mysqlSslServerName" placeholder="db.example.com" />
+                  </label>
+                </div>
               </div>
             </details>
-            <details class="formDetails">
+            <details id="sshSection" class="formDetails">
               <summary>SSH tunnel (optional)</summary>
               <div class="fieldStack">
                 <label class="checkboxField">
                   <input id="sshEnabled" type="checkbox" /> Connect through an SSH tunnel
                 </label>
                 <div class="formGrid">
-                  <label>SSH Host
+                  <label>SSH host
                     <input id="sshHost" placeholder="bastion.example.com" />
                   </label>
-                  <label>SSH Port
+                  <label>SSH port
                     <input id="sshPort" type="number" min="1" max="65535" value="22" />
                   </label>
-                  <label>SSH User
+                  <label>SSH user
                     <input id="sshUser" placeholder="deploy" />
                   </label>
                   <label>Authentication
@@ -184,189 +211,195 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
                       <option value="agent">SSH agent</option>
                     </select>
                   </label>
-                  <label>Password / key passphrase
-                    <input id="sshPassword" type="password" autocomplete="off" />
-                  </label>
+                  <div class="fieldStack">
+                    <label>Password / key passphrase
+                      <input id="sshPassword" type="password" autocomplete="off" />
+                    </label>
+                    <label class="checkboxField" id="clearSshPasswordWrap">
+                      <input id="sshClearPassword" type="checkbox" /> Clear stored SSH secret
+                    </label>
+                  </div>
                   <label>Private key path
                     <input id="sshKeyPath" placeholder="~/.ssh/id_ed25519" />
                   </label>
                 </div>
-                <label class="checkboxField" id="clearSshPasswordWrap" hidden>
-                  <input id="sshClearPassword" type="checkbox" /> Clear stored SSH secret
-                </label>
               </div>
             </details>
-            <label class="checkboxField" id="clearPasswordWrap" hidden>
-              <input id="mysqlClearPassword" type="checkbox" /> Clear stored password
-            </label>
-          </div>
-
-          <div class="actions">
-            <button type="button" id="btnTestConnection" class="secondary">Test connection</button>
-            <span class="spacer"></span>
-            <button type="submit" id="btnSaveConnection">Save connection</button>
-          </div>
-          <div id="testConnectionStatus" class="status" hidden></div>
-        </form>
+          </fieldset>
         </div>
-      </div>
 
-      <section class="panel">
-        <div class="treeControls">
-          <div class="treeFilter">
-            <i class="codicon codicon-search" aria-hidden="true"></i>
-            <input id="objectFilter" placeholder="Filter tables and views" />
-          </div>
-          <button id="btnNewFolder" class="iconBtn" title="New folder" aria-label="New folder"><i class="codicon codicon-new-folder" aria-hidden="true"></i></button>
+        <div id="testConnectionStatus" class="status" role="status"></div>
+        <div class="actions">
+          <button type="button" id="btnTestConnection" class="secondary">Test connection</button>
+          <button id="btnSaveConnection">Save</button>
         </div>
-        <div id="suggestions" class="tree"></div>
-        <div id="connectionTree" class="tree"></div>
-      </section>
-
-      <div id="statusBar" class="status"></div>
-    </div>
+      </form>
+    </dialog>
   `;
 
-  const elements = {
-    connectionFormPanel: document.getElementById('connectionFormPanel'),
-    connectionFormTitle: document.getElementById('connectionFormTitle'),
-    btnCancelConnectionForm: document.getElementById('btnCancelConnectionForm'),
-    connectionForm: document.getElementById('connectionForm'),
-    connectionType: document.getElementById('connectionType'),
-    connectionName: document.getElementById('connectionName'),
-    connectionEnvironment: document.getElementById('connectionEnvironment'),
-    connectionReadOnly: document.getElementById('connectionReadOnly'),
-    envPreview: document.getElementById('envPreview'),
-    sshEnabled: document.getElementById('sshEnabled'),
-    sshHost: document.getElementById('sshHost'),
-    sshPort: document.getElementById('sshPort'),
-    sshUser: document.getElementById('sshUser'),
-    sshAuth: document.getElementById('sshAuth'),
-    sshPassword: document.getElementById('sshPassword'),
-    sshKeyPath: document.getElementById('sshKeyPath'),
-    clearSshPasswordWrap: document.getElementById('clearSshPasswordWrap'),
-    sshClearPassword: document.getElementById('sshClearPassword'),
-    sqliteFields: document.getElementById('sqliteFields'),
-    sqliteFilePath: document.getElementById('sqliteFilePath'),
-    btnBrowseSqlite: document.getElementById('btnBrowseSqlite'),
-    mysqlFields: document.getElementById('mysqlFields'),
-    mysqlHost: document.getElementById('mysqlHost'),
-    mysqlPort: document.getElementById('mysqlPort'),
-    mysqlUser: document.getElementById('mysqlUser'),
-    mysqlPassword: document.getElementById('mysqlPassword'),
-    mysqlDatabase: document.getElementById('mysqlDatabase'),
-    mysqlAllowClearText: document.getElementById('mysqlAllowClearText'),
-    clearTextWarning: document.getElementById('clearTextWarning'),
-    mysqlSslEnabled: document.getElementById('mysqlSslEnabled'),
-    mysqlSslRejectUnauthorized: document.getElementById('mysqlSslRejectUnauthorized'),
-    mysqlSslVerifyServerName: document.getElementById('mysqlSslVerifyServerName'),
-    mysqlSslCaPath: document.getElementById('mysqlSslCaPath'),
-    mysqlSslCertPath: document.getElementById('mysqlSslCertPath'),
-    mysqlSslKeyPath: document.getElementById('mysqlSslKeyPath'),
-    mysqlSslServerName: document.getElementById('mysqlSslServerName'),
-    clearPasswordWrap: document.getElementById('clearPasswordWrap'),
-    mysqlClearPassword: document.getElementById('mysqlClearPassword'),
-    suggestions: document.getElementById('suggestions'),
-    connectionTree: document.getElementById('connectionTree'),
-    objectFilter: document.getElementById('objectFilter'),
-    btnNewFolder: document.getElementById('btnNewFolder'),
-    btnTestConnection: document.getElementById('btnTestConnection'),
-    btnSaveConnection: document.getElementById('btnSaveConnection'),
-    testConnectionStatus: document.getElementById('testConnectionStatus'),
-    statusBar: document.getElementById('statusBar'),
-  };
+  const elements = Object.fromEntries(
+    [...app.querySelectorAll('[id]')].map((element) => [element.id, element]),
+  );
+  const showStatus = createStatusBar(elements.statusBar);
 
   // Add-connection and Refresh live in the view's title bar (contributed via
-  // package.json menus), so the webview no longer duplicates them here.
-  elements.btnCancelConnectionForm.addEventListener('click', () => hideConnectionForm());
-  elements.connectionType.addEventListener('change', updateConnectionTypeFields);
-  elements.btnBrowseSqlite.addEventListener('click', () => sendRequest('pickSqliteFile'));
-  elements.btnTestConnection.addEventListener('click', () => {
-    elements.btnTestConnection.disabled = true;
-    elements.testConnectionStatus.hidden = false;
-    elements.testConnectionStatus.classList.remove('error', 'success');
-    elements.testConnectionStatus.textContent = 'Testing connection…';
-    sendRequest('testConnection', { connection: collectConnectionInput() });
-  });
+  // package.json menus), so the webview does not duplicate them here.
   elements.btnNewFolder.addEventListener('click', () => sendRequest('createFolder'));
-  elements.connectionEnvironment.addEventListener('change', () => {
-    updateEnvPreview();
-    if (state.connectionForm.readOnlyFollows) {
-      elements.connectionReadOnly.checked = elements.connectionEnvironment.value === 'prod';
-    }
-  });
-  elements.connectionReadOnly.addEventListener('change', () => {
-    state.connectionForm.readOnlyFollows = false;
-  });
-  for (const box of [elements.mysqlAllowClearText, elements.mysqlSslEnabled, elements.sshEnabled]) {
-    box.addEventListener('change', updateClearTextWarning);
-  }
+  elements.btnDismissStatus.addEventListener('click', () => showStatus(''));
   elements.objectFilter.value = state.filterTerm;
   elements.objectFilter.addEventListener('input', () => {
     state.filterTerm = elements.objectFilter.value;
     persistUiState();
     renderConnectionTree();
   });
-  elements.connectionFormPanel.addEventListener('click', (event) => {
-    if (event.target === elements.connectionFormPanel) {
-      hideConnectionForm();
+
+  // --- connection form -----------------------------------------------------
+
+  elements.btnCancelConnectionForm.addEventListener('click', () => elements.connectionFormPanel.close());
+  elements.connectionFormPanel.addEventListener('cancel', (event) => {
+    // Escape is easily pressed by mistake, so what was typed takes a second press.
+    if (state.form.changed && !state.form.warned) {
+      event.preventDefault();
+      state.form.warned = true;
+      showFormStatus('Not saved yet. Press Escape again to discard your changes.', 'error');
     }
   });
-
+  elements.connectionFormPanel.addEventListener('close', () => {
+    // It may have been opened again before this event came.
+    if (!elements.connectionFormPanel.open) {
+      resetConnectionForm();
+    }
+  });
   elements.connectionForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    saveConnectionFromForm();
+    if (state.form.saving) {
+      return;
+    }
+    const connection = collectConnectionInput();
+    if (needsPasswordAgain(connection) && !state.form.askedForPassword) {
+      // Once only, because a server may have none.
+      state.form.askedForPassword = true;
+      showFormStatus('The password was for another server. Enter it again, or save once more if there is none.', 'error');
+      elements.mysqlPassword.focus();
+      return;
+    }
+    // Closed by `connectionSaved`; an error leaves it open to be corrected.
+    state.form.saving = sendRequest('saveConnection', {
+      mode: state.form.editingId ? 'edit' : 'add',
+      connection,
+    });
+    updateFormButtons();
   });
-
-  window.addEventListener('message', (event) => {
-    handleEvent(event.data);
+  elements.connectionForm.addEventListener('input', () => connectionFormChanged());
+  elements.connectionForm.addEventListener(
+    'invalid',
+    // The browser cannot point at a field in a closed section.
+    (event) => event.target.closest('details')?.setAttribute('open', ''),
+    true,
+  );
+  elements.connectionType.addEventListener('change', updateConnectionTypeFields);
+  elements.btnBrowseSqlite.addEventListener('click', () => sendRequest('pickSqliteFile'));
+  elements.btnTestConnection.addEventListener('click', () => {
+    if (state.form.testing) {
+      return;
+    }
+    showFormStatus('Testing connection…');
+    state.form.testing = sendRequest('testConnection', { connection: collectConnectionInput() });
+    updateFormButtons();
   });
-
-  // Any click that isn't on an open kebab menu closes it (menu clicks call
-  // stopPropagation), as does Escape.
-  document.addEventListener('click', () => closeAllKebabMenus());
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      closeAllKebabMenus();
+  elements.connectionEnvironment.addEventListener('change', () => {
+    if (state.form.readOnlyFollows) {
+      elements.connectionReadOnly.checked = elements.connectionEnvironment.value === 'prod';
     }
   });
+  elements.connectionReadOnly.addEventListener('change', () => {
+    state.form.readOnlyFollows = false;
+  });
+  for (const box of [elements.mysqlAllowClearText, elements.mysqlSslEnabled, elements.sshEnabled]) {
+    box.addEventListener('change', updateClearTextWarning);
+  }
 
-  // A single monitor handles every drop (registering one per card per render
-  // would fire the reorder multiple times). The innermost drop target decides
+  // --- menu ----------------------------------------------------------------
+
+  // One menu serves every "…" button. As a popover it closes on Escape and on
+  // a click elsewhere, and gives the focus back by itself.
+  let menuButton = null;
+
+  elements.menu.addEventListener('beforetoggle', (event) => {
+    menuButton.setAttribute('aria-expanded', String(event.newState === 'open'));
+  });
+  elements.menu.addEventListener('toggle', (event) => {
+    if (event.newState === 'open') {
+      elements.menu.firstChild.focus();
+    }
+    renderIfWaiting();
+  });
+  elements.menu.addEventListener('keydown', (event) => {
+    const items = [...elements.menu.children];
+    const current = items.indexOf(document.activeElement);
+    const next = { ArrowDown: current + 1, ArrowUp: current - 1, Home: 0, End: -1 }[event.key];
+    if (next !== undefined) {
+      event.preventDefault();
+      items.at(next % items.length).focus();
+    } else if (event.key === 'Tab') {
+      elements.menu.hidePopover();
+    }
+  });
+  window.addEventListener('blur', () => {
+    if (elements.menu.contains(document.activeElement)) {
+      // Else closing it would take the focus back from where the user went.
+      document.activeElement.blur();
+    }
+    elements.menu.hidePopover();
+  });
+
+  // --- drag and drop -------------------------------------------------------
+
+  let dragging = false;
+
+  // A single monitor handles every drop. The innermost drop target decides
   // what a drop means: another card = reorder (adopting that card's folder),
   // a folder block = move into that folder, the tree background = move to the
   // top level.
   monitorForElements({
     canMonitor: ({ source }) => source.data.type === 'connection' || source.data.type === 'folder',
+    onDragStart: () => {
+      dragging = true;
+    },
     onDrop: ({ source, location }) => {
+      dragging = false;
       clearDropIndicators();
-      const target = location.current.dropTargets[0];
-      if (!target) {
-        return;
-      }
-
-      if (source.data.type === 'folder') {
-        const fromId = source.data.folderId;
-        const toId = target.data.type === 'folder' ? target.data.folderId : undefined;
-        if (fromId && toId && fromId !== toId) {
-          dropFolderOnFolder(fromId, toId, extractClosestEdge(target.data));
-        }
-        return;
-      }
-
-      const fromId = source.data.connectionId;
-      if (!fromId) {
-        return;
-      }
-      if (target.data.type === 'connection' && target.data.connectionId !== fromId) {
-        dropConnectionOnConnection(fromId, target.data.connectionId, extractClosestEdge(target.data));
-      } else if (target.data.type === 'folder-drop') {
-        dropConnectionIntoFolder(fromId, target.data.folderId);
-      } else if (target.data.type === 'root') {
-        dropConnectionOnRoot(fromId);
-      }
+      dropped(source, location.current.dropTargets[0]);
+      renderIfWaiting();
     },
   });
+
+  function dropped(source, target) {
+    if (!target) {
+      return;
+    }
+
+    if (source.data.type === 'folder') {
+      const fromId = source.data.folderId;
+      const toId = target.data.type === 'folder' ? target.data.folderId : undefined;
+      if (fromId && toId && fromId !== toId) {
+        dropFolderOnFolder(fromId, toId, extractClosestEdge(target.data));
+      }
+      return;
+    }
+
+    const fromId = source.data.connectionId;
+    if (!fromId) {
+      return;
+    }
+    if (target.data.type === 'connection' && target.data.connectionId !== fromId) {
+      dropConnectionOnConnection(fromId, target.data.connectionId, extractClosestEdge(target.data));
+    } else if (target.data.type === 'folder-drop') {
+      dropConnectionIntoFolder(fromId, target.data.folderId);
+    } else if (target.data.type === 'root') {
+      dropConnectionOnRoot(fromId);
+    }
+  }
 
   // The tree background is the outermost drop target: dropping a foldered
   // connection on empty space moves it back to the top level.
@@ -376,13 +409,27 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     getData: () => ({ type: 'root' }),
   });
 
+  // --- messages ------------------------------------------------------------
+
+  window.addEventListener('message', (event) => {
+    handleEvent(event.data);
+  });
+
   sendRequest('ready');
 
   function handleEvent(message) {
+    const { form } = state;
+    const answersSave = form.saving !== undefined && message.requestId === form.saving;
+    const answersTest = form.testing !== undefined && message.requestId === form.testing;
+    // Any answer will do, also that the user declined a confirmation.
+    if (answersSave || answersTest) {
+      form[answersSave ? 'saving' : 'testing'] = undefined;
+      updateFormButtons();
+    }
+
     switch (message.kind) {
       case 'state':
         state.tree = message.tree;
-        state.connections = message.connections;
         state.folders = message.folders || [];
         state.suggestions = message.suggestions || [];
         renderSuggestions();
@@ -390,33 +437,30 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         break;
 
       case 'sqliteFilePicked':
-        if (message.filePath) {
+        if (message.filePath && elements.connectionFormPanel.open) {
           elements.sqliteFilePath.value = message.filePath;
+          connectionFormChanged();
         }
         break;
 
       case 'connectionSaved':
-        hideConnectionForm();
-        break;
-
-      case 'operationCancelled':
-        elements.btnSaveConnection.disabled = false;
+        if (answersSave) {
+          elements.connectionFormPanel.close();
+        }
         break;
 
       case 'triggerAddConnection':
-        openConnectionForm('add');
+        openConnectionForm();
         break;
 
       case 'connectionSelectedForEdit':
-        openConnectionForm('edit', message.connection);
+        openConnectionForm(message.connection);
         break;
 
       case 'testConnectionResult':
-        elements.btnTestConnection.disabled = false;
-        elements.testConnectionStatus.hidden = false;
-        elements.testConnectionStatus.classList.toggle('error', !message.ok);
-        elements.testConnectionStatus.classList.toggle('success', message.ok);
-        elements.testConnectionStatus.textContent = message.message;
+        if (answersTest) {
+          showFormStatus(message.message, message.ok ? 'success' : 'error');
+        }
         break;
 
       case 'info':
@@ -424,15 +468,15 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
         break;
 
       case 'error':
-        if (state.connectionForm.visible) {
-          // The form covers the status bar, and still has what was typed.
-          elements.btnSaveConnection.disabled = false;
-          elements.btnTestConnection.disabled = false;
-          elements.testConnectionStatus.hidden = false;
-          elements.testConnectionStatus.classList.add('error');
-          elements.testConnectionStatus.textContent = message.message;
+        if (answersSave || answersTest) {
+          showFormStatus(message.message, 'error');
+        } else {
+          showStatus(message.message, true);
+          // It may be why a suggestion could not be added; let it be tried again.
+          elements.suggestions.querySelectorAll(':disabled').forEach((button) => {
+            button.disabled = false;
+          });
         }
-        showStatus(message.message, true);
         if (message.details) {
           console.error(message.details);
         }
@@ -447,111 +491,120 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     requestCounter += 1;
     const requestId = `r${Date.now()}_${requestCounter}`;
     vscode.postMessage({ kind, requestId, ...payload });
+    return requestId;
   }
 
-  function openConnectionForm(mode, connection) {
-    state.connectionForm.visible = true;
-    state.connectionForm.mode = mode;
-    state.connectionForm.editingId = connection ? connection.id : undefined;
-
-    elements.connectionFormTitle.textContent = mode === 'add' ? 'Add connection' : 'Edit connection';
-    elements.connectionFormPanel.hidden = false;
-    elements.clearPasswordWrap.hidden = mode !== 'edit';
-    elements.clearSshPasswordWrap.hidden = mode !== 'edit';
-    elements.btnTestConnection.disabled = false;
-    elements.btnSaveConnection.disabled = false;
-    elements.testConnectionStatus.hidden = true;
-    elements.testConnectionStatus.textContent = '';
-    elements.testConnectionStatus.classList.remove('error', 'success');
-
-    if (!connection) {
-      elements.connectionType.value = 'sqlite';
-      elements.connectionName.value = '';
-      elements.connectionEnvironment.value = '';
-      elements.connectionReadOnly.checked = false;
-      state.connectionForm.readOnlyFollows = true;
-      elements.sqliteFilePath.value = '';
-      elements.mysqlHost.value = '127.0.0.1';
-      elements.mysqlPort.value = '3306';
-      elements.mysqlUser.value = '';
-      elements.mysqlPassword.value = '';
-      elements.mysqlDatabase.value = '';
-      elements.mysqlAllowClearText.checked = false;
-      elements.mysqlSslEnabled.checked = false;
-      elements.mysqlSslRejectUnauthorized.checked = true;
-      elements.mysqlSslVerifyServerName.checked = true;
-      elements.mysqlSslCaPath.value = '';
-      elements.mysqlSslCertPath.value = '';
-      elements.mysqlSslKeyPath.value = '';
-      elements.mysqlSslServerName.value = '';
-      elements.mysqlClearPassword.checked = false;
-      elements.sshEnabled.checked = false;
-      elements.sshHost.value = '';
-      elements.sshPort.value = '22';
-      elements.sshUser.value = '';
-      elements.sshAuth.value = 'password';
-      elements.sshPassword.value = '';
-      elements.sshKeyPath.value = '';
-      elements.sshClearPassword.checked = false;
-      updateConnectionTypeFields();
-      updateEnvPreview();
+  /** Opens the form for a new connection, or to edit the given one. */
+  function openConnectionForm(connection) {
+    const dialog = elements.connectionFormPanel;
+    if (dialog.open && state.form.changed) {
+      showFormStatus('Save or close this connection first.', 'error');
       return;
     }
 
+    resetConnectionForm();
+    if (connection) {
+      fillConnectionForm(connection);
+    }
+    elements.connectionFormTitle.textContent = connection ? 'Edit connection' : 'Add connection';
+    // Only a MySQL connection has secrets that could be stored already.
+    const hasSecrets = connection?.type === 'mysql';
+    elements.clearPasswordWrap.hidden = !hasSecrets;
+    elements.clearSshPasswordWrap.hidden = !hasSecrets;
+    updateSecretHints();
+    elements.sslSection.open = elements.mysqlSslEnabled.checked;
+    elements.sshSection.open = elements.sshEnabled.checked;
+    updateConnectionTypeFields();
+
+    if (!dialog.open) {
+      dialog.showModal();
+      // VS Code's webviews do not allow the autofocus attribute.
+      elements.connectionName.focus();
+    }
+  }
+
+  /** Nothing of one connection may turn up in another one's form, least of all a password. */
+  function resetConnectionForm() {
+    elements.connectionForm.reset();
+    showFormStatus('');
+    Object.assign(state.form, {
+      editingId: undefined,
+      saved: undefined,
+      askedForPassword: false,
+      readOnlyFollows: true,
+      changed: false,
+      warned: false,
+      saving: undefined,
+      testing: undefined,
+    });
+    updateFormButtons();
+  }
+
+  function fillConnectionForm(connection) {
+    state.form.editingId = connection.id;
+    state.form.readOnlyFollows = connection.readOnly === undefined;
     elements.connectionType.value = connection.type;
     elements.connectionName.value = connection.name;
     elements.connectionEnvironment.value = connection.environment || '';
     elements.connectionReadOnly.checked = connection.readOnly ?? connection.environment === 'prod';
-    state.connectionForm.readOnlyFollows = connection.readOnly === undefined;
 
     if (connection.type === 'sqlite') {
       elements.sqliteFilePath.value = connection.filePath;
-    } else {
-      elements.mysqlHost.value = connection.host;
-      elements.mysqlPort.value = String(connection.port);
-      elements.mysqlUser.value = connection.user;
-      elements.mysqlPassword.value = '';
-      elements.mysqlDatabase.value = connection.database;
-      elements.mysqlAllowClearText.checked = Boolean(connection.allowClearTextAuth);
-      elements.mysqlSslEnabled.checked = Boolean(connection.ssl && connection.ssl.enabled);
-      elements.mysqlSslRejectUnauthorized.checked =
-        connection.ssl && connection.ssl.rejectUnauthorized !== undefined
-          ? Boolean(connection.ssl.rejectUnauthorized)
-          : true;
-      elements.mysqlSslVerifyServerName.checked = connection.ssl?.verifyServerName !== false;
-      elements.mysqlSslCaPath.value = connection.ssl && connection.ssl.caPath ? connection.ssl.caPath : '';
-      elements.mysqlSslCertPath.value =
-        connection.ssl && connection.ssl.certPath ? connection.ssl.certPath : '';
-      elements.mysqlSslKeyPath.value = connection.ssl && connection.ssl.keyPath ? connection.ssl.keyPath : '';
-      elements.mysqlSslServerName.value =
-        connection.ssl && connection.ssl.serverName ? connection.ssl.serverName : '';
-      elements.mysqlClearPassword.checked = false;
-
-      const ssh = connection.sshTunnel;
-      elements.sshEnabled.checked = Boolean(ssh && ssh.enabled);
-      elements.sshHost.value = ssh && ssh.host ? ssh.host : '';
-      elements.sshPort.value = ssh && ssh.port ? String(ssh.port) : '22';
-      elements.sshUser.value = ssh && ssh.user ? ssh.user : '';
-      elements.sshAuth.value = ssh && ssh.authMethod ? ssh.authMethod : 'password';
-      elements.sshPassword.value = '';
-      elements.sshKeyPath.value = ssh && ssh.keyPath ? ssh.keyPath : '';
-      elements.sshClearPassword.checked = false;
+      return;
     }
 
-    updateConnectionTypeFields();
-    updateEnvPreview();
+    state.form.saved = connection;
+    elements.mysqlHost.value = connection.host;
+    elements.mysqlPort.value = String(connection.port);
+    elements.mysqlUser.value = connection.user;
+    elements.mysqlDatabase.value = connection.database;
+    elements.mysqlAllowClearText.checked = Boolean(connection.allowClearTextAuth);
+
+    const ssl = connection.ssl ?? {};
+    elements.mysqlSslEnabled.checked = Boolean(ssl.enabled);
+    elements.mysqlSslRejectUnauthorized.checked = ssl.rejectUnauthorized !== false;
+    elements.mysqlSslVerifyServerName.checked = ssl.verifyServerName !== false;
+    elements.mysqlSslCaPath.value = ssl.caPath ?? '';
+    elements.mysqlSslCertPath.value = ssl.certPath ?? '';
+    elements.mysqlSslKeyPath.value = ssl.keyPath ?? '';
+    elements.mysqlSslServerName.value = ssl.serverName ?? '';
+
+    const ssh = connection.sshTunnel ?? {};
+    elements.sshEnabled.checked = Boolean(ssh.enabled);
+    elements.sshHost.value = ssh.host ?? '';
+    elements.sshPort.value = String(ssh.port || 22);
+    elements.sshUser.value = ssh.user ?? '';
+    elements.sshAuth.value = ssh.authMethod ?? 'password';
+    elements.sshKeyPath.value = ssh.keyPath ?? '';
   }
 
-  function hideConnectionForm() {
-    state.connectionForm.visible = false;
-    state.connectionForm.editingId = undefined;
-    elements.connectionFormPanel.hidden = true;
+  /** What was tested is no longer what the form says, so its result goes too. */
+  function connectionFormChanged() {
+    state.form.changed = true;
+    state.form.warned = false;
+    state.form.testing = undefined;
+    updateFormButtons();
+    updateSecretHints();
+    showFormStatus('');
+  }
+
+  /** Not `disabled`: that would drop the focus of whoever pressed one. */
+  function updateFormButtons() {
+    elements.btnSaveConnection.setAttribute('aria-disabled', String(state.form.saving !== undefined));
+    elements.btnTestConnection.setAttribute('aria-disabled', String(state.form.testing !== undefined));
+  }
+
+  /** `kind` is empty, 'success', or 'error'. */
+  function showFormStatus(message, kind = '') {
+    elements.testConnectionStatus.textContent = message;
+    elements.testConnectionStatus.className = `status ${kind}`;
   }
 
   function updateConnectionTypeFields() {
     const isSqlite = elements.connectionType.value === 'sqlite';
-    elements.sqliteFields.hidden = !isSqlite;
-    elements.mysqlFields.hidden = isSqlite;
+    // Disabled as well, so that a field nobody can see cannot block saving.
+    elements.sqliteFields.hidden = elements.sqliteFields.disabled = !isSqlite;
+    elements.mysqlFields.hidden = elements.mysqlFields.disabled = isSqlite;
     updateClearTextWarning();
   }
 
@@ -560,591 +613,642 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
       !elements.mysqlAllowClearText.checked || elements.mysqlSslEnabled.checked || elements.sshEnabled.checked;
   }
 
-  // Live badge next to the Environment select, showing the colour the tree
-  // card (and panel strips) will get.
-  function updateEnvPreview() {
-    const value = elements.connectionEnvironment.value;
-    if (value) {
-      elements.envPreview.hidden = false;
-      elements.envPreview.className = `envBadge env-${value}`;
-      elements.envPreview.textContent = value === 'prod' ? 'production' : value;
-    } else {
-      elements.envPreview.hidden = true;
-    }
+  function updateSecretHints() {
+    elements.mysqlPassword.placeholder = passwordHint(state.form.saved, collectServer());
+    elements.sshPassword.placeholder = sshSecretHint(state.form.saved?.sshTunnel, collectTunnel());
+  }
+
+  function needsPasswordAgain(connection) {
+    return (
+      connection.type === 'mysql' &&
+      !connection.password &&
+      !connection.clearPassword &&
+      losesPassword(state.form.saved, connection)
+    );
   }
 
   function collectConnectionInput() {
-    const environment = elements.connectionEnvironment.value || undefined;
-    // Left alone, the box stays tied to the environment.
-    const readOnly = state.connectionForm.readOnlyFollows ? undefined : elements.connectionReadOnly.checked;
+    const common = {
+      id: state.form.editingId,
+      name: elements.connectionName.value.trim(),
+      environment: elements.connectionEnvironment.value || undefined,
+      // Left alone, the box stays tied to the environment.
+      readOnly: state.form.readOnlyFollows ? undefined : elements.connectionReadOnly.checked,
+    };
 
     if (elements.connectionType.value === 'sqlite') {
-      return {
-        id: state.connectionForm.editingId,
-        type: 'sqlite',
-        name: elements.connectionName.value.trim(),
-        environment,
-        readOnly,
-        filePath: elements.sqliteFilePath.value.trim(),
-      };
+      return { ...common, type: 'sqlite', filePath: elements.sqliteFilePath.value.trim() };
     }
 
-    const sslEnabled = elements.mysqlSslEnabled.checked;
     return {
-      id: state.connectionForm.editingId,
+      ...common,
       type: 'mysql',
-      name: elements.connectionName.value.trim(),
-      environment,
-      readOnly,
-      host: elements.mysqlHost.value.trim(),
-      port: Number(elements.mysqlPort.value || 3306),
+      // Includes the tunnel, which like SSL keeps its settings while switched off.
+      ...collectServer(),
       user: elements.mysqlUser.value.trim(),
       password: elements.mysqlPassword.value,
       clearPassword: elements.mysqlClearPassword.checked,
       database: elements.mysqlDatabase.value.trim(),
       allowClearTextAuth: elements.mysqlAllowClearText.checked,
-      sshTunnel: elements.sshEnabled.checked
-        ? {
-            enabled: true,
-            host: elements.sshHost.value.trim(),
-            port: Number(elements.sshPort.value || 22),
-            user: elements.sshUser.value.trim(),
-            authMethod: elements.sshAuth.value,
-            keyPath: normalizeOptional(elements.sshKeyPath.value),
-          }
-        : undefined,
       sshPassword: elements.sshPassword.value || undefined,
       clearSshPassword: elements.sshClearPassword.checked,
-      ssl: sslEnabled
-        ? {
-            enabled: true,
-            rejectUnauthorized: elements.mysqlSslRejectUnauthorized.checked,
-            verifyServerName: elements.mysqlSslVerifyServerName.checked,
-            caPath: normalizeOptional(elements.mysqlSslCaPath.value),
-            certPath: normalizeOptional(elements.mysqlSslCertPath.value),
-            keyPath: normalizeOptional(elements.mysqlSslKeyPath.value),
-            serverName: normalizeOptional(elements.mysqlSslServerName.value),
-          }
-        : {
-            enabled: false,
-            rejectUnauthorized: true,
-          },
+      ssl: {
+        enabled: elements.mysqlSslEnabled.checked,
+        rejectUnauthorized: elements.mysqlSslRejectUnauthorized.checked,
+        verifyServerName: elements.mysqlSslVerifyServerName.checked,
+        caPath: normalizeOptional(elements.mysqlSslCaPath.value),
+        certPath: normalizeOptional(elements.mysqlSslCertPath.value),
+        keyPath: normalizeOptional(elements.mysqlSslKeyPath.value),
+        serverName: normalizeOptional(elements.mysqlSslServerName.value),
+      },
     };
   }
 
-  function saveConnectionFromForm() {
-    sendRequest('saveConnection', {
-      mode: state.connectionForm.mode,
-      connection: collectConnectionInput(),
+  function collectServer() {
+    return {
+      host: elements.mysqlHost.value.trim(),
+      port: Number(elements.mysqlPort.value || 3306),
+      sshTunnel: collectTunnel(),
+    };
+  }
+
+  function collectTunnel() {
+    return {
+      enabled: elements.sshEnabled.checked,
+      host: elements.sshHost.value.trim(),
+      port: Number(elements.sshPort.value || 22),
+      user: elements.sshUser.value.trim(),
+      authMethod: elements.sshAuth.value,
+      keyPath: normalizeOptional(elements.sshKeyPath.value),
+    };
+  }
+
+  // --- drawing -------------------------------------------------------------
+
+  // The host sends its state often: once at first and again for each connection
+  // that finishes loading. So every card stays in place, and only the parts of
+  // it that would look different are filled again.
+
+  /** Card and folder elements by id. */
+  const cards = new Map();
+  const folderBlocks = new Map();
+  /** What an element was last filled with, as JSON. */
+  const drawn = new WeakMap();
+
+  function fill(element, content, build) {
+    const next = JSON.stringify(content);
+    if (drawn.get(element) !== next) {
+      drawn.set(element, next);
+      element.replaceChildren(...build());
+    }
+  }
+
+  /** Give `parent` these children in this order, moving as few as possible. */
+  function arrange(parent, wanted) {
+    const keep = new Set(wanted);
+    for (const child of [...parent.children]) {
+      if (!keep.has(child)) {
+        child.remove();
+      }
+    }
+    wanted.forEach((child, index) => {
+      if (parent.children[index] !== child) {
+        parent.insertBefore(child, parent.children[index] ?? null);
+      }
     });
-    // Closed by `connectionSaved`; an error leaves it open to be corrected.
-    elements.btnSaveConnection.disabled = true;
+  }
+
+  function forgetMissing(known, ids) {
+    for (const [id, { cleanup }] of known) {
+      if (!ids.has(id)) {
+        cleanup();
+        known.delete(id);
+      }
+    }
+  }
+
+  /** Focus the control with this key, unless the user is working elsewhere. */
+  function focusKey(key) {
+    if (document.hasFocus()) {
+      const control = [...app.querySelectorAll('[data-key]')].find((element) => element.dataset.key === key);
+      control?.focus({ preventScroll: true });
+    }
+  }
+
+  let renderWaiting = false;
+
+  function renderIfWaiting() {
+    if (renderWaiting) {
+      renderConnectionTree();
+    }
+  }
+
+  function renderConnectionTree() {
+    // The menu belongs to a card, and so does what is being dragged.
+    if (dragging || elements.menu.matches(':popover-open')) {
+      renderWaiting = true;
+      return;
+    }
+    renderWaiting = false;
+
+    const { key } = document.activeElement.dataset;
+    const term = state.filterTerm.trim().toLowerCase();
+    // Reordering only makes sense over the full, unfiltered list, and needs
+    // somewhere to drop (another card or a folder).
+    const movable = term === '' && (state.tree.length > 1 || state.folders.length > 0);
+
+    forgetMissing(cards, new Set(state.tree.map((connection) => connection.connectionId)));
+    forgetMissing(folderBlocks, new Set(state.folders.map((folder) => folder.id)));
+
+    const blocks = groupConnections().flatMap(({ folder, connections }) =>
+      folder
+        ? [drawFolder(folder, connections, term, movable)]
+        : connections.map((connection) => drawConnectionCard(connection, term, movable)),
+    );
+    arrange(elements.connectionTree, blocks.length > 0 ? blocks : emptyTree());
+
+    if (key && document.activeElement === document.body) {
+      focusKey(key);
+    }
+  }
+
+  function emptyTree() {
+    const add = create('button', '', 'Add connection');
+    add.dataset.key = 'add';
+    add.addEventListener('click', () => openConnectionForm());
+    return [create('div', 'muted', 'No connections yet.'), add];
+  }
+
+  /**
+   * The connections as they are shown: folders first (in their saved order),
+   * then the top level. A folderId pointing at a folder that no longer exists
+   * degrades to the top level rather than hiding the connection.
+   */
+  function groupConnections() {
+    const groups = [...state.folders.map((folder) => ({ folder, connections: [] })), { connections: [] }];
+    for (const connection of state.tree) {
+      const group = groups.find(({ folder }) => folder && folder.id === connection.folderId) ?? groups.at(-1);
+      group.connections.push(connection);
+    }
+    return groups;
   }
 
   /** Cards for the databases of Laravel projects in the workspace. */
   function renderSuggestions() {
     elements.suggestions.hidden = state.suggestions.length === 0;
-    elements.suggestions.replaceChildren(
+    fill(elements.suggestions, state.suggestions, () => [
+      create('div', 'muted', 'Found in .env'),
       ...state.suggestions.map((suggestion) => {
-        const card = document.createElement('div');
-        card.className = 'suggestion';
-        card.innerHTML =
-          '<div class="suggestionText">' +
-          `<strong>${escapeHtml(suggestion.name)}</strong>` +
-          `<span class="muted">${escapeHtml(suggestion.detail)}</span>` +
-          '<span class="muted">Found in a .env file of this workspace</span>' +
-          '</div>';
-        const actions = document.createElement('div');
-        actions.className = 'inlineButtons';
-        const add = document.createElement('button');
-        add.className = 'small';
-        add.textContent = 'Add';
+        const text = create('div', 'suggestionText');
+        text.append(create('strong', '', suggestion.name), create('span', 'muted', suggestion.detail));
+
+        const add = create('button', '', 'Add');
         add.setAttribute('aria-label', `Add connection ${suggestion.name}`);
         add.addEventListener('click', () => {
           add.disabled = true;
-          showStatus(`Connecting to ${suggestion.name}…`);
           sendRequest('addSuggestion', { id: suggestion.id });
         });
-        const dismiss = document.createElement('button');
-        dismiss.className = 'iconBtn';
-        dismiss.title = 'Dismiss';
-        dismiss.setAttribute('aria-label', `Dismiss ${suggestion.name}`);
-        dismiss.innerHTML = '<i class="codicon codicon-close" aria-hidden="true"></i>';
+        const dismiss = iconButton('close', 'Dismiss', `Dismiss ${suggestion.name}`);
         dismiss.addEventListener('click', () => sendRequest('dismissSuggestion', { id: suggestion.id }));
+        const actions = create('div', 'inlineButtons');
         actions.append(add, dismiss);
-        card.append(actions);
+
+        const card = create('div', 'suggestion');
+        card.append(text, actions);
         return card;
       }),
+    ]);
+  }
+
+  function drawConnectionCard(connection, term, movable) {
+    const id = connection.connectionId;
+    if (!cards.has(id)) {
+      cards.set(id, createConnectionCard(id));
+    }
+    const card = cards.get(id);
+    const { schemas, ...about } = connection;
+
+    applyEnvironment(card.element, card.strip, connection.environment);
+    nameHandle(card.handle, connection.name, movable);
+
+    const searchOpen = openSearches.has(id);
+    const searchable = schemas.some((schema) => schema.objects.length > 0);
+    fill(card.header, { about, searchOpen, searchable }, () => [
+      card.handle,
+      ...connectionHeader(connection, searchOpen, searchable),
+    ]);
+
+    if (searchOpen && !card.search) {
+      card.search = buildConnectionSearchRow(id);
+      card.header.after(card.search);
+    } else if (!searchOpen && card.search) {
+      card.search.remove();
+      card.search = null;
+    }
+
+    const terms = [term, (state.connectionSearch[id] || '').trim().toLowerCase()].filter(Boolean);
+    const note = connectionNote(connection);
+    fill(card.body, { schemas, terms, note }, () => connectionBody(id, schemas, terms, note));
+    return card.element;
+  }
+
+  /** The parts of a card that stay for as long as the connection does. */
+  function createConnectionCard(connectionId) {
+    const element = create('div', 'treeConnection');
+    const strip = create('div', 'envStrip');
+    const header = create('div', 'treeConnectionHeader');
+    const body = create('div');
+    const handle = dragHandle(`${connectionId} move`, (step) => stepConnection(connectionId, step));
+    header.append(handle);
+    element.append(strip, header, body);
+    return {
+      element,
+      strip,
+      header,
+      body,
+      handle,
+      search: null,
+      cleanup: registerConnectionDrag(element, handle, connectionId),
+    };
+  }
+
+  const STATUS = {
+    connected: ['circle-filled', 'Connected'],
+    connecting: ['loading codicon-modifier-spin', 'Connecting…'],
+    disconnected: ['circle-outline', 'Not connected'],
+    error: ['error', 'Connection failed'],
+  };
+
+  function connectionHeader(connection, searchOpen, searchable) {
+    const { connectionId, name, status } = connection;
+
+    const label = create('span', 'treeLabel');
+    label.append(icon(connection.connectionType === 'mysql' ? 'server' : 'database'), nameOf(name));
+    if (connection.readOnly) {
+      label.append(meaningfulIcon('lock', 'Read-only'));
+    }
+    const statusIcon = meaningfulIcon(...STATUS[status]);
+    statusIcon.classList.add('treeStatus', status);
+    label.append(statusIcon);
+
+    const tags = create('span', 'treeTags');
+    tags.append(create('span', 'treeType', connection.connectionType === 'mysql' ? 'MySQL' : 'SQLite'));
+
+    const actions = create('div', 'inlineButtons');
+    const connect =
+      status === 'connected'
+        ? iconButton('refresh', 'Reload connection', `Reload ${name}`)
+        : iconButton('plug', 'Connect', `Connect to ${name}`);
+    connect.dataset.key = `${connectionId} connect`;
+    // Not `disabled`: that would drop the focus of whoever pressed it.
+    connect.setAttribute('aria-disabled', String(status === 'connecting'));
+    connect.addEventListener('click', () => {
+      if (status !== 'connecting') {
+        sendRequest('connectConnection', { connectionId });
+      }
+    });
+    actions.append(connect);
+
+    if (searchable) {
+      const search = iconButton('search', 'Search tables in this connection', `Search tables in ${name}`);
+      search.dataset.key = `${connectionId} search`;
+      search.setAttribute('aria-pressed', String(searchOpen));
+      search.addEventListener('click', () => toggleConnectionSearch(connectionId));
+      actions.append(search);
+    }
+
+    actions.append(menuTrigger(`${connectionId} menu`, name, connectionMenu(connection)));
+    return [label, tags, actions];
+  }
+
+  function connectionMenu({ connectionId, status, readOnly }) {
+    const request = (kind) => () => sendRequest(kind, { connectionId });
+    const connected = [
+      { label: 'New query', icon: 'terminal', onSelect: request('newQuery') },
+      !readOnly && { label: 'Import SQL file…', icon: 'cloud-upload', onSelect: request('importSql') },
+      { label: 'Export database…', icon: 'desktop-download', onSelect: request('exportDatabase') },
+      { label: 'Disconnect', icon: 'debug-disconnect', onSelect: request('disconnectConnection') },
+    ].filter(Boolean);
+    const cancel = { label: 'Cancel', icon: 'close', onSelect: request('disconnectConnection') };
+    return [
+      ...(status === 'connected' ? connected : []),
+      ...(status === 'connecting' ? [cancel] : []),
+      { label: 'Edit connection', icon: 'edit', onSelect: request('selectConnectionForEdit') },
+      // Confirmation happens host-side via a native modal — webview confirm()
+      // is blocked in the VS Code webview sandbox.
+      { label: 'Remove connection', icon: 'trash', onSelect: request('removeConnection') },
+    ];
+  }
+
+  /** What a card says above its tables, or instead of them. */
+  function connectionNote({ status, message, schemas }) {
+    if (status === 'error') {
+      return { className: 'warning', text: message || 'Connection error' };
+    }
+    if (status === 'disconnected' || schemas.length > 0) {
+      return null;
+    }
+    return { className: 'treeNote', text: status === 'connecting' ? 'Connecting…' : 'No tables or views.' };
+  }
+
+  function connectionBody(connectionId, schemas, terms, note) {
+    const parts = note ? [create('div', note.className, note.text)] : [];
+    const matches = (object) => terms.every((term) => object.name.toLowerCase().includes(term));
+    for (const schema of schemas) {
+      const objects = schema.objects.filter(matches);
+      if (objects.length > 0) {
+        parts.push(buildSchema(connectionId, schema, objects, terms.length > 0));
+      }
+    }
+    if (parts.length === 0 && schemas.length > 0) {
+      parts.push(create('div', 'treeNote', 'No tables or views match.'));
+    }
+    return parts;
+  }
+
+  function buildSchema(connectionId, schema, objects, filtered) {
+    const details = create('details', 'treeSchema');
+    // Schemas default to open; a collapsed set (not an expanded one) means
+    // newly discovered schemas start expanded. An active filter forces
+    // everything open so matches are visible, without touching saved state.
+    const key = schemaKey(connectionId, schema.name);
+    details.open = filtered || !state.collapsedSchemas.has(key);
+    details.addEventListener('toggle', () => {
+      // Also fires once for being built open.
+      if (filtered || details.open !== state.collapsedSchemas.has(key)) {
+        return;
+      }
+      if (details.open) {
+        state.collapsedSchemas.delete(key);
+      } else {
+        state.collapsedSchemas.add(key);
+      }
+      persistUiState();
+    });
+
+    const summary = create('summary');
+    summary.dataset.key = `${key} toggle`;
+    const views = schema.objects.filter((object) => object.type === 'view').length;
+    const tables = schema.objects.length - views;
+    summary.append(
+      chevron(),
+      icon('symbol-namespace'),
+      nameOf(schema.name),
+      countOf(tables && plural(tables, 'table'), views && plural(views, 'view')),
     );
+
+    const list = create('div', 'treeObjects');
+    list.append(...objects.map((object) => buildObject(connectionId, schema.name, object)));
+    details.append(summary, list);
+    return details;
   }
 
-  function renderConnectionTree() {
-    // Release the previous render's drag registrations before the DOM they were
-    // bound to is discarded.
-    for (const cleanup of connectionDragCleanups) {
-      cleanup();
-    }
-    connectionDragCleanups = [];
-
-    const tree = elements.connectionTree;
-    tree.innerHTML = '';
-
-    if (state.tree.length === 0 && state.folders.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'muted';
-      empty.textContent = 'No connections yet. Use the + button in the view title to add one.';
-      tree.appendChild(empty);
-      return;
-    }
-
-    const term = state.filterTerm.trim().toLowerCase();
-    // Reordering only makes sense over the full, unfiltered list, and needs
-    // somewhere to drop (another card or a folder).
-    const dragEnabled = term === '' && (state.tree.length > 1 || state.folders.length > 0);
-    const opts = { term, dragEnabled };
-
-    // Folders first (in their saved order), then top-level connections. A
-    // folderId pointing at a folder that no longer exists degrades to the top
-    // level rather than hiding the connection.
-    const folderIds = new Set(state.folders.map((folder) => folder.id));
-    const grouped = new Map();
-    const rootNodes = [];
-    for (const connection of state.tree) {
-      if (connection.folderId && folderIds.has(connection.folderId)) {
-        if (!grouped.has(connection.folderId)) {
-          grouped.set(connection.folderId, []);
-        }
-        grouped.get(connection.folderId).push(connection);
-      } else {
-        rootNodes.push(connection);
-      }
-    }
-
-    for (const folder of state.folders) {
-      tree.appendChild(buildFolderBlock(folder, grouped.get(folder.id) || [], opts));
-    }
-    for (const connection of rootNodes) {
-      tree.appendChild(buildConnectionCard(connection, opts));
-    }
-
-    restoreSearchFocus();
+  function buildObject(connectionId, schema, object) {
+    const key = objectKey(connectionId, schema, object);
+    const button = create('button', key === state.selectedKey ? 'treeObject selected' : 'treeObject');
+    button.dataset.key = key;
+    button.title = `${object.type === 'view' ? 'View' : 'Table'} ${schema}.${object.name}`;
+    button.append(icon(object.type === 'view' ? 'eye' : 'table'), create('span', 'objectName', object.name));
+    button.addEventListener('click', () => {
+      elements.connectionTree.querySelector('.treeObject.selected')?.classList.remove('selected');
+      button.classList.add('selected');
+      state.selectedKey = key;
+      persistUiState();
+      sendRequest('openTable', {
+        connectionId,
+        schema,
+        objectName: object.name,
+        objectType: object.type,
+        pageSize: 50,
+      });
+    });
+    return button;
   }
 
-  function buildConnectionCard(connection, { term, dragEnabled }) {
-      const block = document.createElement('div');
-      block.className = 'treeConnection';
-      if (connection.environment) {
-        block.dataset.env = connection.environment;
-      }
+  function drawFolder(folder, connections, term, movable) {
+    if (!folderBlocks.has(folder.id)) {
+      folderBlocks.set(folder.id, createFolderBlock(folder.id));
+    }
+    const block = folderBlocks.get(folder.id);
+    // A match must not stay hidden in a closed folder.
+    const open = term !== '' || !state.collapsedFolders.has(folder.id);
+    nameHandle(block.handle, folder.name, movable && state.folders.length > 1);
 
-      const header = document.createElement('div');
-      header.className = 'treeConnectionHeader';
-
-      let dragHandleEl = null;
-      if (dragEnabled) {
-        header.classList.add('draggable');
-        dragHandleEl = document.createElement('button');
-        dragHandleEl.type = 'button';
-        dragHandleEl.className = 'dragHandle';
-        dragHandleEl.title = 'Drag to reorder';
-        dragHandleEl.setAttribute('aria-label', `Reorder connection ${connection.name}`);
-        dragHandleEl.innerHTML = '<i class="codicon codicon-gripper" aria-hidden="true"></i>';
-        header.appendChild(dragHandleEl);
-      }
-
-      const title = document.createElement('div');
-      title.className = 'treeTitle';
-      const connectionIcon = connection.connectionType === 'mysql' ? 'codicon-server' : 'codicon-database';
-      const envBadge = connection.environment
-        ? `<span class="envBadge env-${escapeHtml(connection.environment)}">${escapeHtml(
-            connection.environment === 'prod' ? 'production' : connection.environment,
-          )}</span>`
-        : '';
-      const lock = connection.readOnly
-        ? '<i class="codicon codicon-lock" title="Read-only" role="img" aria-label="Read-only"></i>'
-        : '';
-      title.innerHTML =
-        '<span class="treeLabel">' +
-        `<i class="codicon ${connectionIcon}" aria-hidden="true"></i>` +
-        `<span class="treeName" title="${escapeHtml(connection.name)}">${escapeHtml(connection.name)}</span>` +
-        `${lock}</span>` +
-        `<span class="treeTags">${envBadge}<span class="treeType">${escapeHtml(connection.connectionType)}</span></span>`;
-      header.appendChild(title);
-
-      const status = document.createElement('span');
-      if (connection.status === 'connected') {
-        status.className = 'statusDot ok';
-        status.title = 'Connected';
-      } else if (connection.status === 'disconnected') {
-        status.className = 'statusDot off';
-        status.title = 'Not connected';
-      } else {
-        status.className = 'statusDot err';
-        status.title = connection.message || 'Connection error';
-      }
-      status.innerHTML = '<i class="codicon codicon-circle-filled" aria-hidden="true"></i>';
-      header.appendChild(status);
-
-      const actions = document.createElement('div');
-      actions.className = 'inlineButtons';
-
-      const isConnected = connection.status === 'connected';
-      const connectBtn = document.createElement('button');
-      connectBtn.type = 'button';
-      connectBtn.className = 'iconBtn';
-      connectBtn.title = isConnected ? 'Reload connection' : 'Connect';
-      connectBtn.setAttribute(
-        'aria-label',
-        `${isConnected ? 'Reload' : 'Connect'} connection ${connection.name}`,
+    fill(block.header, { folder, open, filtered: term !== '', count: connections.length }, () => {
+      const toggle = create('button', 'folderToggle');
+      toggle.dataset.key = `${folder.id} toggle`;
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.disabled = term !== '';
+      toggle.append(
+        chevron(),
+        icon(open ? 'folder-opened' : 'folder'),
+        nameOf(folder.name),
+        countOf(plural(connections.length, 'connection')),
       );
-      connectBtn.innerHTML = `<i class="codicon ${isConnected ? 'codicon-refresh' : 'codicon-plug'}" aria-hidden="true"></i>`;
-      connectBtn.addEventListener('click', () => {
-        connectBtn.disabled = true;
-        showStatus(`Connecting to ${connection.name}…`);
-        sendRequest('connectConnection', { connectionId: connection.connectionId });
+      toggle.addEventListener('click', () => {
+        if (open) {
+          state.collapsedFolders.add(folder.id);
+        } else {
+          state.collapsedFolders.delete(folder.id);
+        }
+        persistUiState();
+        renderConnectionTree();
       });
-      actions.appendChild(connectBtn);
-
-      const connTerm = (state.connectionSearch[connection.connectionId] || '').trim().toLowerCase();
-      const searchOpen = openSearches.has(connection.connectionId);
-
-      if (connection.schemas.some((schema) => schema.objects.length > 0)) {
-        const searchBtn = document.createElement('button');
-        searchBtn.type = 'button';
-        searchBtn.className = 'iconBtn';
-        searchBtn.title = 'Search tables in this connection';
-        searchBtn.setAttribute('aria-label', `Search tables in ${connection.name}`);
-        searchBtn.setAttribute('aria-pressed', String(searchOpen));
-        searchBtn.innerHTML = '<i class="codicon codicon-search" aria-hidden="true"></i>';
-        searchBtn.addEventListener('click', () => toggleConnectionSearch(connection.connectionId));
-        actions.appendChild(searchBtn);
-      }
-
-      const menuItems = [];
-      if (connection.status === 'connected') {
-        menuItems.push({
-          label: 'New query',
-          icon: 'codicon-terminal',
-          onSelect: () => sendRequest('newQuery', { connectionId: connection.connectionId }),
-        });
-        if (!connection.readOnly) {
-          menuItems.push({
-            label: 'Import SQL file…',
-            icon: 'codicon-cloud-upload',
-            onSelect: () => sendRequest('importSql', { connectionId: connection.connectionId }),
-          });
-        }
-        menuItems.push({
-          label: 'Export database…',
-          icon: 'codicon-desktop-download',
-          onSelect: () => sendRequest('exportDatabase', { connectionId: connection.connectionId }),
-        });
-        menuItems.push({
-          label: 'Disconnect',
-          icon: 'codicon-debug-disconnect',
-          onSelect: () => sendRequest('disconnectConnection', { connectionId: connection.connectionId }),
-        });
-      }
-      menuItems.push({
-        label: 'Edit connection',
-        icon: 'codicon-edit',
-        onSelect: () => sendRequest('selectConnectionForEdit', { connectionId: connection.connectionId }),
-      });
-      menuItems.push({
-        label: 'Remove connection',
-        icon: 'codicon-trash',
-        danger: true,
-        // Confirmation happens host-side via a native modal — webview confirm()
-        // is blocked in the VS Code webview sandbox.
-        onSelect: () => sendRequest('removeConnection', { connectionId: connection.connectionId }),
-      });
-
-      actions.appendChild(buildKebabMenu(menuItems));
-      header.appendChild(actions);
-
-      block.appendChild(header);
-
-      if (connection.status === 'error') {
-        const error = document.createElement('div');
-        error.className = 'warning';
-        error.textContent = connection.message || 'Connection error';
-        block.appendChild(error);
-      }
-
-      if (connection.status === 'disconnected') {
-        const hint = document.createElement('div');
-        hint.className = 'muted treeNoMatch';
-        hint.textContent = 'Not connected — use the plug button to connect.';
-        block.appendChild(hint);
-      }
-
-      if (searchOpen) {
-        block.appendChild(buildConnectionSearchRow(connection.connectionId));
-      }
-
-      const anyTermActive = Boolean(term || connTerm);
-      let matchesShown = 0;
-
-      for (const schema of connection.schemas) {
-        const matchingObjects = anyTermActive
-          ? schema.objects.filter((object) => {
-              const name = object.name.toLowerCase();
-              return (!term || name.includes(term)) && (!connTerm || name.includes(connTerm));
-            })
-          : schema.objects;
-
-        if (anyTermActive && matchingObjects.length === 0) {
-          continue;
-        }
-        matchesShown += matchingObjects.length;
-
-        const schemaDetails = document.createElement('details');
-        schemaDetails.className = 'treeSchema';
-        // Schemas default to open; a collapsed set (not an expanded one) means
-        // newly discovered schemas start expanded. An active filter forces
-        // everything open so matches are visible, without touching saved state.
-        const key = schemaKey(connection.connectionId, schema.name);
-        schemaDetails.open = anyTermActive ? true : !state.collapsedSchemas.has(key);
-        schemaDetails.addEventListener('toggle', () => {
-          if (state.filterTerm.trim() || (state.connectionSearch[connection.connectionId] || '').trim()) {
-            return;
-          }
-          if (schemaDetails.open) {
-            state.collapsedSchemas.delete(key);
-          } else {
-            state.collapsedSchemas.add(key);
-          }
-          persistUiState();
-        });
-
-        const summary = document.createElement('summary');
-        const tableCount = schema.objects.filter((object) => object.type !== 'view').length;
-        const viewCount = schema.objects.filter((object) => object.type === 'view').length;
-        const counts = [];
-        if (tableCount) {
-          counts.push(`${tableCount} table${tableCount === 1 ? '' : 's'}`);
-        }
-        if (viewCount) {
-          counts.push(`${viewCount} view${viewCount === 1 ? '' : 's'}`);
-        }
-        summary.innerHTML =
-          '<i class="codicon codicon-chevron-right treeChevron" aria-hidden="true"></i>' +
-          '<i class="codicon codicon-symbol-namespace" aria-hidden="true"></i>' +
-          `<span class="schemaName">${escapeHtml(schema.name)}</span>` +
-          `<span class="schemaCount">${escapeHtml(counts.join(' · '))}</span>`;
-        schemaDetails.appendChild(summary);
-
-        const objectList = document.createElement('div');
-        objectList.className = 'treeObjects';
-
-        for (const object of matchingObjects) {
-          const objectButton = document.createElement('button');
-          objectButton.className = 'treeObject';
-          const objectIcon = object.type === 'view' ? 'codicon-eye' : 'codicon-table';
-          objectButton.innerHTML =
-            `<i class="codicon ${objectIcon}" aria-hidden="true"></i>` +
-            `<span class="objectName">${escapeHtml(object.name)}</span>`;
-          objectButton.title = `${object.type === 'view' ? 'View' : 'Table'} ${schema.name}.${object.name}`;
-
-          if (
-            state.selectedObject &&
-            state.selectedObject.connectionId === connection.connectionId &&
-            state.selectedObject.schema === schema.name &&
-            state.selectedObject.objectName === object.name &&
-            state.selectedObject.objectType === object.type
-          ) {
-            objectButton.classList.add('selected');
-          }
-
-          objectButton.addEventListener('click', () => {
-            state.selectedObject = {
-              connectionId: connection.connectionId,
-              schema: schema.name,
-              objectName: object.name,
-              objectType: object.type,
-            };
-            persistUiState();
-
-            sendRequest('openTable', {
-              connectionId: connection.connectionId,
-              schema: schema.name,
-              objectName: object.name,
-              objectType: object.type,
-              pageSize: 50,
-            });
-            renderConnectionTree();
-          });
-
-          objectList.appendChild(objectButton);
-        }
-
-        schemaDetails.appendChild(objectList);
-        block.appendChild(schemaDetails);
-      }
-
-      if (anyTermActive && matchesShown === 0 && connection.schemas.length > 0) {
-        const noMatch = document.createElement('div');
-        noMatch.className = 'muted treeNoMatch';
-        noMatch.textContent = 'No tables or views match.';
-        block.appendChild(noMatch);
-      }
-
-      if (dragHandleEl) {
-        registerConnectionDrag(block, dragHandleEl, connection.connectionId);
-      }
-
-      return block;
-  }
-
-  function buildFolderBlock(folder, connections, opts) {
-    const block = document.createElement('div');
-    block.className = 'treeFolder';
-    const collapsed = state.collapsedFolders.has(folder.id);
-    if (collapsed) {
-      block.classList.add('collapsed');
-    }
-
-    const header = document.createElement('div');
-    header.className = 'treeFolderHeader';
-
-    let handle = null;
-    if (opts.dragEnabled && state.folders.length > 1) {
-      header.classList.add('draggable');
-      handle = document.createElement('button');
-      handle.type = 'button';
-      handle.className = 'dragHandle';
-      handle.title = 'Drag to reorder';
-      handle.setAttribute('aria-label', `Reorder folder ${folder.name}`);
-      handle.innerHTML = '<i class="codicon codicon-gripper" aria-hidden="true"></i>';
-      header.appendChild(handle);
-    }
-
-    const title = document.createElement('div');
-    title.className = 'treeTitle';
-    title.innerHTML =
-      '<i class="codicon codicon-chevron-right treeChevron" aria-hidden="true"></i>' +
-      `<i class="codicon ${collapsed ? 'codicon-folder' : 'codicon-folder-opened'}" aria-hidden="true"></i>` +
-      `<span class="treeName">${escapeHtml(folder.name)}</span>` +
-      `<span class="treeType">${connections.length} connection${connections.length === 1 ? '' : 's'}</span>`;
-    header.appendChild(title);
-
-    const actions = document.createElement('div');
-    actions.className = 'inlineButtons';
-    actions.appendChild(
-      buildKebabMenu([
+      const menu = menuTrigger(`${folder.id} menu`, folder.name, [
         {
           label: 'Rename folder',
-          icon: 'codicon-edit',
+          icon: 'edit',
           onSelect: () => sendRequest('renameFolder', { folderId: folder.id }),
         },
         {
           label: 'Remove folder',
-          icon: 'codicon-trash',
-          danger: true,
+          icon: 'trash',
           // Host-side modal confirms; members return to the top level.
           onSelect: () => sendRequest('removeFolder', { folderId: folder.id }),
         },
-      ]),
-    );
-    header.appendChild(actions);
-
-    header.addEventListener('click', (event) => {
-      if (event.target.closest('button')) {
-        return;
-      }
-      if (state.collapsedFolders.has(folder.id)) {
-        state.collapsedFolders.delete(folder.id);
-      } else {
-        state.collapsedFolders.add(folder.id);
-      }
-      persistUiState();
-      renderConnectionTree();
+      ]);
+      return [block.handle, toggle, menu];
     });
 
-    block.appendChild(header);
-
-    if (!collapsed) {
-      const body = document.createElement('div');
-      body.className = 'treeFolderBody';
-      if (connections.length === 0) {
-        const hint = document.createElement('div');
-        hint.className = 'muted treeNoMatch';
-        hint.textContent = 'Empty folder — drag connections here.';
-        body.appendChild(hint);
-      }
-      for (const connection of connections) {
-        body.appendChild(buildConnectionCard(connection, opts));
-      }
-      block.appendChild(body);
+    block.body.hidden = !open;
+    if (open) {
+      const inside = connections.map((connection) => drawConnectionCard(connection, term, movable));
+      arrange(block.body, inside.length > 0 ? inside : [block.emptyNote]);
     }
+    return block.element;
+  }
 
-    if (opts.dragEnabled) {
-      registerFolderDrag(block, handle, folder.id);
-    }
-
-    return block;
+  function createFolderBlock(folderId) {
+    const element = create('div', 'treeFolder');
+    const header = create('div', 'treeFolderHeader');
+    const body = create('div', 'treeFolderBody');
+    const handle = dragHandle(`${folderId} move`, (step) => stepFolder(folderId, step));
+    header.append(handle);
+    element.append(header, body);
+    return {
+      element,
+      header,
+      body,
+      handle,
+      emptyNote: create('div', 'treeNote', 'Empty folder — drag connections here.'),
+      cleanup: registerFolderDrag(element, handle, folderId),
+    };
   }
 
   function toggleConnectionSearch(connectionId) {
-    if (openSearches.has(connectionId)) {
+    const opening = !openSearches.has(connectionId);
+    if (opening) {
+      openSearches.add(connectionId);
+    } else {
       openSearches.delete(connectionId);
       // Closing the row also drops its filter so the tree returns to normal.
       delete state.connectionSearch[connectionId];
       persistUiState();
-    } else {
-      openSearches.add(connectionId);
-      pendingSearchFocus = { connectionId, caret: 0 };
     }
     renderConnectionTree();
+    if (opening) {
+      cards.get(connectionId).search.querySelector('input').focus();
+    } else {
+      focusKey(`${connectionId} search`);
+    }
   }
 
   function buildConnectionSearchRow(connectionId) {
-    const wrap = document.createElement('div');
-    wrap.className = 'connSearch';
-    wrap.innerHTML = '<i class="codicon codicon-search" aria-hidden="true"></i>';
-
-    const input = document.createElement('input');
+    const input = create('input');
     input.placeholder = 'Search tables and views';
+    input.setAttribute('aria-label', input.placeholder);
     input.value = state.connectionSearch[connectionId] || '';
-    input.dataset.connSearch = connectionId;
     input.addEventListener('input', () => {
       state.connectionSearch[connectionId] = input.value;
       persistUiState();
-      pendingSearchFocus = { connectionId, caret: input.selectionStart };
       renderConnectionTree();
     });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
-        event.stopPropagation();
         toggleConnectionSearch(connectionId);
       }
     });
-    wrap.appendChild(input);
-
-    return wrap;
+    const row = create('div', 'searchBox');
+    row.append(icon('search'), input);
+    return row;
   }
 
-  function restoreSearchFocus() {
-    if (!pendingSearchFocus) {
-      return;
-    }
-    const { connectionId, caret } = pendingSearchFocus;
-    pendingSearchFocus = null;
-    const input = elements.connectionTree.querySelector(
-      `input[data-conn-search="${CSS.escape(connectionId)}"]`,
-    );
-    if (input) {
-      input.focus();
-      const position = caret ?? input.value.length;
-      input.setSelectionRange(position, position);
-    }
+  // --- pieces --------------------------------------------------------------
+
+  function create(tag, className = '', text = '') {
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
   }
+
+  function icon(name) {
+    const element = create('i', `codicon codicon-${name}`);
+    element.setAttribute('aria-hidden', 'true');
+    return element;
+  }
+
+  /** An icon that says something the text beside it does not. */
+  function meaningfulIcon(name, meaning) {
+    const element = create('i', `codicon codicon-${name}`);
+    element.title = meaning;
+    element.setAttribute('role', 'img');
+    element.setAttribute('aria-label', meaning);
+    return element;
+  }
+
+  function chevron() {
+    const element = icon('chevron-right');
+    element.classList.add('treeChevron');
+    return element;
+  }
+
+  function iconButton(name, title, label) {
+    const button = create('button', 'iconBtn');
+    button.title = title;
+    button.setAttribute('aria-label', label);
+    button.append(icon(name));
+    return button;
+  }
+
+  function nameOf(name) {
+    const element = create('span', 'treeName', name);
+    element.title = name;
+    return element;
+  }
+
+  function countOf(...counts) {
+    const element = create('span', 'treeCount');
+    element.append(...counts.filter(Boolean).map((text) => create('span', '', text)));
+    return element;
+  }
+
+  function plural(count, noun) {
+    return `${count} ${noun}${count === 1 ? '' : 's'}`;
+  }
+
+  /** The grip to drag a card or folder by. `onStep` gets -1 for up and 1 for down. */
+  function dragHandle(key, onStep) {
+    const handle = create('button', 'dragHandle');
+    handle.dataset.key = key;
+    handle.title = 'Drag to move, or press Alt+Up or Alt+Down';
+    handle.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
+    handle.append(icon('gripper'));
+    handle.addEventListener('keydown', (event) => {
+      const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+      if (step && event.altKey) {
+        event.preventDefault();
+        onStep(step);
+      }
+    });
+    return handle;
+  }
+
+  function nameHandle(handle, name, movable) {
+    handle.hidden = !movable;
+    handle.setAttribute('aria-label', `Move ${name}`);
+  }
+
+  function menuTrigger(key, name, items) {
+    const trigger = iconButton('ellipsis', 'More actions', `More actions for ${name}`);
+    trigger.dataset.key = key;
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    // The browser opens and closes it; this only decides what is in it.
+    trigger.popoverTargetElement = elements.menu;
+    trigger.addEventListener('click', () => {
+      if (elements.menu.matches(':popover-open')) {
+        if (menuButton === trigger) {
+          return;
+        }
+        elements.menu.hidePopover();
+      }
+      menuButton = trigger;
+      elements.menu.setAttribute('aria-label', trigger.getAttribute('aria-label'));
+      elements.menu.replaceChildren(...items.map(menuItem));
+    });
+    return trigger;
+  }
+
+  function menuItem({ label, icon: iconName, onSelect }) {
+    const item = create('button', 'menuItem');
+    item.setAttribute('role', 'menuitem');
+    item.tabIndex = -1;
+    item.append(icon(iconName), create('span', '', label));
+    item.addEventListener('click', () => {
+      elements.menu.hidePopover();
+      onSelect();
+    });
+    return item;
+  }
+
+  // --- moving --------------------------------------------------------------
 
   // Wires one connection card as both a drag source (via its grip handle) and a
   // drop target. The closest-edge hitbox drives the top/bottom drop indicator;
-  // the actual reorder is handled centrally by the monitor registered at init.
+  // the actual reorder is handled centrally by the monitor.
   function registerConnectionDrag(block, handle, connectionId) {
-    connectionDragCleanups.push(
+    return combine(
       draggable({
         element: block,
         dragHandle: handle,
@@ -1179,19 +1283,14 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
   // drop target — for folder drags it reorders with the closest-edge indicator;
   // for connection drags it means "move into this folder".
   function registerFolderDrag(block, handle, folderId) {
-    if (handle) {
-      connectionDragCleanups.push(
-        draggable({
-          element: block,
-          dragHandle: handle,
-          getInitialData: () => ({ type: 'folder', folderId }),
-          onDragStart: () => block.classList.add('dragging'),
-          onDrop: () => block.classList.remove('dragging'),
-        }),
-      );
-    }
-
-    connectionDragCleanups.push(
+    return combine(
+      draggable({
+        element: block,
+        dragHandle: handle,
+        getInitialData: () => ({ type: 'folder', folderId }),
+        onDragStart: () => block.classList.add('dragging'),
+        onDrop: () => block.classList.remove('dragging'),
+      }),
       dropTargetForElements({
         element: block,
         canDrop: ({ source }) =>
@@ -1235,6 +1334,42 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     }
     for (const element of document.querySelectorAll('.dropInto')) {
       element.classList.remove('dropInto');
+    }
+  }
+
+  /** One place up or down with the keyboard, into and out of folders on the way. */
+  function stepConnection(connectionId, step) {
+    const groups = groupConnections();
+    const isIt = (connection) => connection.connectionId === connectionId;
+    const from = groups.findIndex(({ connections }) => connections.some(isIt));
+    const { connections } = groups[from];
+    const neighbour = connections[connections.findIndex(isIt) + step];
+    if (neighbour) {
+      dropConnectionOnConnection(connectionId, neighbour.connectionId, step < 0 ? 'top' : 'bottom');
+      return;
+    }
+
+    const next = groups[from + step];
+    if (!next) {
+      return;
+    }
+    const nearest = next.connections.at(step < 0 ? -1 : 0);
+    // Else the card would vanish into a closed folder.
+    state.collapsedFolders.delete(next.folder?.id);
+    persistUiState();
+    if (nearest) {
+      dropConnectionOnConnection(connectionId, nearest.connectionId, step < 0 ? 'bottom' : 'top');
+    } else if (next.folder) {
+      dropConnectionIntoFolder(connectionId, next.folder.id);
+    } else {
+      dropConnectionOnRoot(connectionId);
+    }
+  }
+
+  function stepFolder(folderId, step) {
+    const neighbour = state.folders[state.folders.findIndex((folder) => folder.id === folderId) + step];
+    if (neighbour) {
+      dropFolderOnFolder(folderId, neighbour.id, step < 0 ? 'top' : 'bottom');
     }
   }
 
@@ -1294,17 +1429,10 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
 
   function applyConnectionMove(fromId, folderId, order) {
     const rank = new Map(order.map((id, index) => [id, index]));
-    const byRank = (getId) => (a, b) => rank.get(getId(a)) - rank.get(getId(b));
-    state.tree = [...state.tree].sort(byRank((connection) => connection.connectionId));
-    state.connections = [...state.connections].sort(byRank((connection) => connection.id));
+    state.tree = [...state.tree].sort((a, b) => rank.get(a.connectionId) - rank.get(b.connectionId));
     for (const node of state.tree) {
       if (node.connectionId === fromId) {
         node.folderId = folderId ?? undefined;
-      }
-    }
-    for (const connection of state.connections) {
-      if (connection.id === fromId) {
-        connection.folderId = folderId ?? undefined;
       }
     }
 
@@ -1333,82 +1461,8 @@ import { attachClosestEdge, extractClosestEdge } from '@atlaskit/pragmatic-drag-
     sendRequest('reorderFolders', { orderedIds: order });
   }
 
-  function buildKebabMenu(items) {
-    const wrap = document.createElement('div');
-    wrap.className = 'kebabMenu';
-
-    const trigger = document.createElement('button');
-    trigger.className = 'iconBtn';
-    trigger.title = 'More actions';
-    trigger.setAttribute('aria-label', 'More actions');
-    trigger.setAttribute('aria-haspopup', 'true');
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.innerHTML = '<i class="codicon codicon-ellipsis" aria-hidden="true"></i>';
-
-    const dropdown = document.createElement('div');
-    dropdown.className = 'kebabDropdown';
-    dropdown.hidden = true;
-
-    for (const item of items) {
-      const entry = document.createElement('button');
-      entry.className = item.danger ? 'kebabItem danger' : 'kebabItem';
-      entry.innerHTML =
-        `<i class="codicon ${item.icon}" aria-hidden="true"></i>` +
-        `<span>${escapeHtml(item.label)}</span>`;
-      entry.addEventListener('click', (event) => {
-        event.stopPropagation();
-        closeAllKebabMenus();
-        item.onSelect();
-      });
-      dropdown.appendChild(entry);
-    }
-
-    trigger.addEventListener('click', (event) => {
-      event.stopPropagation();
-      const willOpen = dropdown.hidden;
-      closeAllKebabMenus();
-      if (willOpen) {
-        dropdown.hidden = false;
-        trigger.setAttribute('aria-expanded', 'true');
-      }
-    });
-
-    wrap.appendChild(trigger);
-    wrap.appendChild(dropdown);
-    return wrap;
-  }
-
-  function closeAllKebabMenus() {
-    for (const dropdown of document.querySelectorAll('.kebabDropdown')) {
-      dropdown.hidden = true;
-    }
-    for (const trigger of document.querySelectorAll('.kebabMenu .iconBtn')) {
-      trigger.setAttribute('aria-expanded', 'false');
-    }
-  }
-
-  function showStatus(message, isError = false) {
-    elements.statusBar.textContent = message;
-    elements.statusBar.classList.toggle('error', isError);
-
-    window.clearTimeout(showStatus._timeout);
-    showStatus._timeout = window.setTimeout(() => {
-      elements.statusBar.textContent = '';
-      elements.statusBar.classList.remove('error');
-    }, 5000);
-  }
-
   function normalizeOptional(value) {
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : undefined;
-  }
-
-  function escapeHtml(value) {
-    return String(value)
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
   }
 })();

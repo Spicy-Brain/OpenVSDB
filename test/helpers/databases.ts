@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { DatabaseClient, DatabaseSession } from '../../src/db/client';
 import { MySqlClient } from '../../src/db/mysqlClient';
 import { SqliteClient } from '../../src/db/sqliteClient';
@@ -9,12 +10,17 @@ import { runStatements } from '../../src/sql/scriptRunner';
 import { splitStatements } from '../../src/sql/statements';
 import { RawQueryResult } from '../../src/types';
 
-/** e.g. mysql://root:secret@127.0.0.1:3306/scratch. The database is wiped. */
+/**
+ * e.g. mysql://root:secret@127.0.0.1:3306/scratch. The database is wiped, or
+ * used to create scratch_worker0 and so on when test files run in parallel.
+ */
 const MYSQL_URL = process.env.OPENVSDB_TEST_MYSQL;
 
 export interface TestDatabase {
   dialect: SqlDialect;
   schema: string;
+  /** SQLite only. */
+  filePath?: string;
   open(options?: { readOnly?: boolean }): Promise<DatabaseClient>;
   cleanUp(): Promise<void>;
 }
@@ -47,32 +53,40 @@ export async function createSqliteDatabase(): Promise<TestDatabase & { filePath:
 }
 
 export function mysqlTarget(url: URL): { host: string; port: number; user: string; database: string } {
+  const worker = process.env.MOCHA_WORKER_ID;
   return {
     host: url.hostname,
     port: Number(url.port || 3306),
     user: decodeURIComponent(url.username),
-    database: url.pathname.slice(1),
+    database: givenDatabase(url) + (worker === undefined ? '' : `_worker${worker}`),
   };
+}
+
+function givenDatabase(url: URL): string {
+  return url.pathname.slice(1);
 }
 
 async function createMySqlDatabase(url: URL): Promise<TestDatabase> {
   const target = mysqlTarget(url);
+  const { database } = target;
+  const password = decodeURIComponent(url.password);
+  const admin = new MySqlClient({ ...target, database: givenDatabase(url) }, password, false);
+  await setUp(admin, `DROP DATABASE IF EXISTS \`${database}\`; CREATE DATABASE \`${database}\``);
   const clients: DatabaseClient[] = [];
-  const open = async ({ readOnly = false } = {}) => {
-    const client = new MySqlClient(target, decodeURIComponent(url.password), readOnly);
-    clients.push(client);
-    return client;
-  };
-
-  const session = await (await open()).openSession();
-  await runScript(session, `DROP DATABASE \`${target.database}\`; CREATE DATABASE \`${target.database}\``);
-  await session.dispose();
   return {
     dialect: 'mysql',
-    schema: target.database,
-    open,
-    cleanUp: async () => {
+    schema: database,
+    async open({ readOnly = false } = {}) {
+      const client = new MySqlClient(target, password, readOnly);
+      clients.push(client);
+      return client;
+    },
+    async cleanUp() {
       await Promise.all(clients.map((client) => client.dispose()));
+      if (database !== givenDatabase(url)) {
+        await setUp(admin, `DROP DATABASE \`${database}\``);
+      }
+      await admin.dispose();
     },
   };
 }
@@ -86,8 +100,22 @@ export async function runScript(session: DatabaseSession, script: string, maxRow
   return outcome.results;
 }
 
+/** Run a script to prepare a test. For SQLite in this process, because starting another one takes long. */
+export async function setUp(client: DatabaseClient, script: string): Promise<void> {
+  if (client instanceof SqliteClient) {
+    const db = new DatabaseSync(client['filePath'], { enableDoubleQuotedStringLiterals: true });
+    try {
+      splitStatements(script, 'sqlite').forEach(({ sql }) => db.exec(sql));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+  await runAlone(client, script);
+}
+
 /** Run a script in a session of its own. */
-export async function setUp(client: DatabaseClient, script: string): Promise<RawQueryResult[]> {
+export async function runAlone(client: DatabaseClient, script: string): Promise<RawQueryResult[]> {
   const session = await client.openSession();
   try {
     return await runScript(session, script);

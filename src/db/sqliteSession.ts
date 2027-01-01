@@ -15,6 +15,7 @@ export class SqliteSession implements DatabaseSession {
   constructor(
     private readonly host: SqliteProcess,
     readonly readOnly: boolean,
+    private readonly loadTableInfo: (schema: string, name: string) => Promise<TableInfo>,
   ) {}
 
   get transactionOpen(): boolean {
@@ -28,9 +29,11 @@ export class SqliteSession implements DatabaseSession {
   async run(statement: string, options: RunOptions): Promise<RawQueryResult[]> {
     return this.exclusive(async () => {
       const started = performance.now();
-      const result = await this.host.call({ op: 'run', sql: statement, maxRows: options.maxRows });
+      const result = await this.host.call({ op: 'run', sql: statement, ...options });
       const durationMs = Math.round(performance.now() - started);
       const producesRows = result.columns.length > 0;
+      // SQLite keeps reporting the count of the last change for later statements.
+      const changes = /^\s*(insert|update|delete|replace|with)\b/i.test(statement) ? result.changes : 0;
       return [
         {
           statementIndex: 0,
@@ -41,9 +44,9 @@ export class SqliteSession implements DatabaseSession {
           ...(producesRows
             ? { origins: result.origins, ...(result.more ? { truncated: true } : {}) }
             : {
-                affectedRows: result.changes,
-                // SQLite keeps reporting the last id for every later statement.
-                ...(result.changes > 0 && /^\s*(insert|replace)\b/i.test(statement)
+                affectedRows: changes,
+                // The same goes for the last id.
+                ...(changes > 0 && /^\s*(insert|replace)\b/i.test(statement)
                   ? { lastInsertId: toScalar(result.lastInsertRowid) }
                   : {}),
               }),
@@ -71,6 +74,10 @@ export class SqliteSession implements DatabaseSession {
     }
   }
 
+  getTableInfo(schema: string, name: string): Promise<TableInfo> {
+    return this.exclusive(() => this.loadTableInfo(schema, name));
+  }
+
   async applyUpdates(info: TableInfo, updates: RowUpdate[]): Promise<Array<Record<string, Scalar>>> {
     assertWritable(info);
     return this.exclusive(() =>
@@ -80,7 +87,7 @@ export class SqliteSession implements DatabaseSession {
 
   async cancel(): Promise<void> {
     if (this.running && this.isAlive()) {
-      this.host.close(
+      void this.host.close(
         new QueryCancelledError(
           this.transactionOpen
             ? 'Query cancelled. The open transaction was rolled back.'
@@ -90,8 +97,8 @@ export class SqliteSession implements DatabaseSession {
     }
   }
 
-  async dispose(): Promise<void> {
-    this.host.close(new Error('The session was closed.'));
+  dispose(): Promise<void> {
+    return this.host.close(new Error('The session was closed.'));
   }
 
   private begin(): void {

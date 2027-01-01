@@ -58,6 +58,9 @@ export interface MySqlSslOptions {
   serverName?: string;
 }
 
+/** What decides which MySQL server a connection talks to. */
+export type MySqlServer = Pick<MySqlConnectionMeta, 'host' | 'port' | 'sshTunnel'>;
+
 export interface MySqlConnectionMeta extends BaseConnectionMeta {
   type: 'mysql';
   host: string;
@@ -127,7 +130,7 @@ export interface ConnectionTreeNode {
   environment?: ConnectionEnvironment;
   readOnly: boolean;
   /** 'disconnected' = no client yet; connecting is explicit (or via opening a table). */
-  status: 'connected' | 'disconnected' | 'error';
+  status: 'connected' | 'connecting' | 'disconnected' | 'error';
   message?: string;
   schemas: SchemaNode[];
 }
@@ -139,6 +142,8 @@ export interface ColumnInfo {
   isPrimaryKey: boolean;
   isUniqueKey: boolean;
   isAutoIncrement: boolean;
+  /** SQLite's INTEGER PRIMARY KEY: gets the next number unless a value is given. */
+  isRowId?: boolean;
   /** Computed by the database; never written. */
   isGenerated: boolean;
   /** Holds bytes: values are shown, and typed, as `0x…` hex. */
@@ -157,12 +162,19 @@ export interface WritableKeyInfo {
   reason?: string;
 }
 
+/** The columns an index keeps in order. */
+export type TableIndex = SortSpec[];
+
 export interface TableInfo {
   schema: string;
   name: string;
   objectType: 'table' | 'view';
   columns: ColumnInfo[];
   writableKey: WritableKeyInfo;
+  /** MySQL only. Those that can deliver rows in order; none with expressions or parts of columns. */
+  indexes?: TableIndex[];
+  /** What addresses SQLite's implicit row id, where there is one. */
+  rowId?: string;
   readOnly: boolean;
   readOnlyReason?: string;
 }
@@ -268,6 +280,8 @@ export interface RawQueryResult {
   columns: string[];
   /** Per column; null for expressions. Absent when the driver cannot tell. */
   origins?: Array<ColumnOrigin | null>;
+  /** Per column, whether it holds numbers; a DECIMAL arrives as text. Absent when the driver cannot tell. */
+  numeric?: boolean[];
   rows: RawValue[][];
   rowCount: number;
   /** More rows existed than the limit; the rest were not fetched. */
@@ -287,6 +301,11 @@ export interface RowUpdate {
   original: Record<string, Scalar>;
   /** Columns whose previous value was bytes, so `0x…` input means bytes too. */
   binary?: string[];
+  /**
+   * The whole row as it was shown. A rowid can come to mean another row, so
+   * rows addressed by one are refused unless all of this still matches.
+   */
+  shown?: RowData;
 }
 
 export interface InsertRowRequest {
@@ -307,4 +326,6 @@ export interface DeleteRowsRequest {
   schema: string;
   table: string;
   keys: RowKey[];
+  /** The rows as they were shown, in the order of `keys`. See {@link RowUpdate.shown}. */
+  shown?: RowData[];
 }

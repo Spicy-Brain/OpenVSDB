@@ -37,6 +37,30 @@ describe('completionContext', () => {
     assert.deepEqual(at('SELECT * FROM a; SELECT | FROM b; SELECT * FROM c')?.tables, [{ table: 'b' }]);
   });
 
+  it('offers columns where UPDATE and FROM do not name a table', () => {
+    for (const sql of [
+      'INSERT INTO a (n) VALUES (1) ON DUPLICATE KEY UPDATE |',
+      'SELECT EXTRACT(YEAR FROM |) FROM a',
+      "SELECT TRIM(LEADING ' ' FROM |) FROM a",
+      'SELECT SUBSTRING((name) FROM |) FROM a',
+    ]) {
+      const context = at(sql);
+      assert.equal(context?.expectsTable, false, sql);
+      assert.deepEqual(context?.tables, [{ table: 'a' }], sql);
+    }
+    assert.deepEqual(at('SELECT EXTRACT(YEAR FROM created), | FROM a')?.tables, [{ table: 'a' }]);
+    assert.deepEqual(at('SELECT * FROM a FOR UPDATE; SELECT |')?.tables, []);
+    assert.equal(at('SELECT EXTRACT(YEAR FROM (SELECT max(d) FROM |))')?.expectsTable, true);
+  });
+
+  it('follows the last USE above the cursor', () => {
+    assert.equal(at('USE shop; SELECT * FROM |; USE other')?.database, 'shop');
+    assert.equal(at('USE shop\nuse `my db`;\nSELECT * FROM |')?.database, 'my db');
+    assert.equal(at('USE |')?.database, undefined);
+    assert.equal(at('SELECT * FROM |')?.database, undefined);
+    assert.equal(at('USE shop; SELECT * FROM |', 'sqlite')?.database, undefined);
+  });
+
   it('stays quiet inside strings and comments', () => {
     assert.equal(at("SELECT 'a|b' FROM t"), undefined);
     assert.equal(at("SELECT 'a|"), undefined);

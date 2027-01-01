@@ -12,6 +12,12 @@ describe('identifier quoting', () => {
     assert.equal(quoteIdentifier('sqlite', 'a"b'), '"a""b"');
   });
 
+  it('allows blank names where the database does', () => {
+    assert.equal(quoteIdentifier('sqlite', ''), '""');
+    assert.equal(quoteIdentifier('sqlite', ' '), '" "');
+    assert.throws(() => quoteIdentifier('mysql', ' '), /cannot be empty/);
+  });
+
   it('quotes qualified identifiers', () => {
     assert.equal(quoteQualifiedIdentifier('mysql', 'app', 'users'), '`app`.`users`');
     assert.equal(quoteQualifiedIdentifier('sqlite', 'main', 'users'), '"main"."users"');

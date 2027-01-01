@@ -1,3 +1,5 @@
+import { keepTabInside } from './shared.js';
+
 const MAX_SHOWN = 200;
 
 /**
@@ -22,6 +24,7 @@ export function createPreviewDialog() {
     </form>
   `;
   document.body.appendChild(dialog);
+  keepTabInside(dialog);
 
   const title = dialog.querySelector('h1');
   const note = dialog.querySelector('p');
@@ -33,17 +36,23 @@ export function createPreviewDialog() {
     const confirmed = dialog.returnValue === 'apply';
     // Otherwise Escape would repeat the previous answer.
     dialog.returnValue = '';
+    // The button that opened it is disabled by now, so the focus stayed in here.
+    if (dialog.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
     resolve?.(confirmed);
     resolve = null;
   });
 
   const confirm = ({ statements, environment, inTransaction = false }) => {
     const production = environment === 'prod';
-    const count = `${statements.length} change${statements.length === 1 ? '' : 's'}`;
-    title.textContent = production ? `Apply ${count} to PRODUCTION?` : `Apply ${count}?`;
+    // Each statement changes one row, but maybe several values in it.
+    const rows = `${statements.length} row${statements.length === 1 ? '' : 's'}`;
+    title.textContent = production ? `Update ${rows} on PRODUCTION?` : `Update ${rows}?`;
     note.textContent = inTransaction
-      ? 'These run inside the open transaction and are saved when you commit it.'
+      ? 'This runs inside the open transaction and is saved when you commit it.'
       : 'Either all of these are saved or none.';
+    note.hidden = statements.length === 1 && !inTransaction;
     const shown = statements.slice(0, MAX_SHOWN);
     if (shown.length < statements.length) {
       shown.push(`-- … and ${statements.length - shown.length} more`);
@@ -52,10 +61,10 @@ export function createPreviewDialog() {
     dialog.classList.toggle('production', production);
     apply.textContent = production ? 'Apply to production' : 'Apply';
     apply.classList.toggle('danger', production);
-    // A stray Enter should be harmless where it matters.
-    cancel.autofocus = production;
-    apply.autofocus = !production;
     dialog.showModal();
+    // A stray Enter should be harmless where it matters. VS Code's webviews do
+    // not allow the autofocus attribute.
+    (production ? cancel : apply).focus();
     return new Promise((settle) => {
       resolve = settle;
     });

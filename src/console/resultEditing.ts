@@ -1,4 +1,4 @@
-import { fromScalar, toScalar } from '../db/valueCodec';
+import { baseType, fromScalar, toScalar } from '../db/valueCodec';
 import { SqlDialect } from '../sql/identifier';
 import { isWritableColumn } from '../sql/mutations';
 import { parseSingleTableSelect } from '../sql/selectSource';
@@ -31,10 +31,10 @@ export async function findEditableResult(
   dialect: SqlDialect,
   loadTable: (schema: string, table: string) => Promise<TableInfo>,
 ): Promise<EditableResult | undefined> {
-  const source = parseSingleTableSelect(sql, dialect);
   const origins = result.origins;
   const first = origins?.find((origin) => origin !== null);
-  if (!source || !origins || !first || result.rows.length === 0) {
+  const source = first && result.rows.length > 0 ? parseSingleTableSelect(sql, dialect) : undefined;
+  if (!source || !origins || !first) {
     return undefined;
   }
   if (origins.some((origin) => origin && (origin.schema !== first.schema || origin.table !== first.table))) {
@@ -52,6 +52,11 @@ export async function findEditableResult(
     return undefined;
   }
   if (info.readOnly || info.writableKey.kind === 'none') {
+    return undefined;
+  }
+  // MySQL rounds FLOAT to six digits here, so such a key can name another row.
+  const isKey = (column: ColumnInfo) => info.writableKey.columns.includes(column.name);
+  if (dialect === 'mysql' && info.columns.some((column) => isKey(column) && baseType(column.dataType) === 'float')) {
     return undefined;
   }
 
@@ -85,7 +90,13 @@ export function toRowUpdates(result: RawQueryResult, editable: EditableResult, e
       throw new Error('That row can no longer be edited. Run the query again.');
     }
 
-    const update: RowUpdate = { key: keyOf(editable, row), changes: {}, original: {}, binary: [] };
+    const update: RowUpdate = {
+      key: keyOf(editable, row),
+      changes: {},
+      original: {},
+      binary: [],
+      shown: { key: null, values: valuesByColumn(result, row) },
+    };
     for (const [index, value] of Object.entries(changes)) {
       const column = editable.columns[Number(index)];
       if (!column) {
@@ -112,7 +123,7 @@ export function applyStored(
   return edits.map(({ rowIndex }, position) => {
     const changes: Record<number, Scalar> = {};
     result.origins?.forEach((origin, index) => {
-      if (origin && origin.column in stored[position]) {
+      if (origin && Object.hasOwn(stored[position], origin.column)) {
         const value = stored[position][origin.column];
         const column = editable.columns[index] ?? editable.info.columns.find((item) => item.name === origin.column);
         const wasBytes = result.rows[rowIndex][index] instanceof Uint8Array;
@@ -122,6 +133,24 @@ export function applyStored(
     });
     return { rowIndex, changes };
   });
+}
+
+/** Undo {@link applyStored} for one row. Returns the cells that changed. */
+export function putBack(result: RawQueryResult, rowIndex: number, before: RawValue[]): Record<number, Scalar> {
+  const after = result.rows[rowIndex];
+  result.rows[rowIndex] = before;
+  return Object.fromEntries(
+    before.flatMap((value, index) => (value === after[index] ? [] : [[index, toScalar(value)]])),
+  );
+}
+
+function valuesByColumn({ origins }: RawQueryResult, row: RawValue[]): Record<string, Scalar> {
+  return Object.fromEntries(
+    row.flatMap((value, index) => {
+      const column = origins?.[index]?.column;
+      return column === undefined ? [] : [[column, toScalar(value)]];
+    }),
+  );
 }
 
 function keyOf(editable: EditableResult, row: RawValue[]): RowKey {

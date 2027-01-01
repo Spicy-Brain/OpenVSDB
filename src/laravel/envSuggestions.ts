@@ -4,6 +4,8 @@ import { ConnectionEnvironment, ConnectionInput } from '../types';
 import { COMPOSE_FILES, EnvConnection, connectionFromEnv, isSameDatabase } from './envConnection';
 
 const DISMISSED_KEY = 'openvsdb.dismissedEnvConnections';
+/** A project arrives file by file, and should be looked at once. */
+const SETTLE_MS = 300;
 
 /** What the sidebar shows; everything secret stays on this side. */
 export interface SuggestedConnection {
@@ -23,8 +25,8 @@ interface Found extends EnvConnection {
  */
 export class EnvSuggestions implements vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
-  private readonly watcher = vscode.workspace.createFileSystemWatcher('**/.env');
-  private readonly folders = vscode.workspace.onDidChangeWorkspaceFolders(() => this.changed.fire());
+  private readonly watchers: vscode.Disposable[];
+  private settling: NodeJS.Timeout | undefined;
 
   readonly onDidChange = this.changed.event;
 
@@ -32,10 +34,21 @@ export class EnvSuggestions implements vscode.Disposable {
     private readonly state: vscode.Memento,
     private readonly connectionStore: ConnectionStore,
   ) {
-    const fire = () => this.changed.fire();
-    this.watcher.onDidCreate(fire);
-    this.watcher.onDidChange(fire);
-    this.watcher.onDidDelete(fire);
+    const changed = () => {
+      clearTimeout(this.settling);
+      this.settling = setTimeout(() => this.changed.fire(), SETTLE_MS);
+    };
+    const env = vscode.workspace.createFileSystemWatcher('**/.env');
+    env.onDidCreate(changed);
+    env.onDidChange(changed);
+    env.onDidDelete(changed);
+    // The rest of what makes a suggestion can come after the .env file.
+    const others = ['**/artisan', '**/database/*.sqlite'].map((pattern) => {
+      const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, true, true);
+      watcher.onDidCreate(changed);
+      return watcher;
+    });
+    this.watchers = [env, ...others, vscode.workspace.onDidChangeWorkspaceFolders(changed)];
   }
 
   /** Suggestions the user has not dismissed. */
@@ -74,9 +87,9 @@ export class EnvSuggestions implements vscode.Disposable {
   }
 
   dispose(): void {
+    clearTimeout(this.settling);
     this.changed.dispose();
-    this.watcher.dispose();
-    this.folders.dispose();
+    this.watchers.forEach((watcher) => watcher.dispose());
   }
 
   private dismissed(): string[] {

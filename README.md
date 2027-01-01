@@ -1,6 +1,6 @@
 # OpenVSDB
 
-**Browse, edit and query MySQL and SQLite without leaving VS Code.** Every edit is shown as SQL before it is saved, and production is read-only until you say otherwise.
+**Browse, edit and query MySQL and SQLite without leaving VS Code.** Changed cells are shown as SQL before they are saved, and production is read-only until you say otherwise.
 
 ![A books table in OpenVSDB with three edited cells waiting for review](docs/images/hero.png)
 
@@ -26,7 +26,7 @@ Mark a connection as production and it turns red and read-only, enforced by the 
 
 ## Your `.sql` files are the query editor
 
-Run one statement with `Ctrl+Enter` (`Cmd+Enter`), or the whole file with `Ctrl+Shift+Enter` (`Cmd+Shift+Enter`). Each file has its own session, so transactions and temporary tables work as you expect. Closing a file with an open transaction asks whether to commit.
+Pick a connection at the top of the file, then run one statement with `Ctrl+Enter` (`Cmd+Enter`), or the whole file with `Ctrl+Shift+Enter` (`Cmd+Shift+Enter`). Each file has its own session, so transactions and temporary tables work as you expect. Closing a file with an open transaction asks whether to commit.
 
 ![Two queries in a SQL file with their results beside them](docs/images/sql.png)
 
@@ -57,7 +57,7 @@ Needs VS Code 1.103 or newer. There is nothing else to install.
 
 - Query results stop at 1,000 rows. Change this with the `openvsdb.query.rowLimit` setting; exports can still fetch everything.
 - SSH servers have to be confirmed once, and are refused if their key changes.
-- With SSL, the certificate has to be valid and belong to the server. If MySQL generated its own certificate, turn off **Check server name** in the connection.
+- With SSL, the certificate has to be valid and belong to the server. If MySQL generated its own certificate, enter the server's `ca.pem` as **CA path** and turn off **Check server name**.
 - Connections follow Settings Sync. Passwords and SSH secrets stay on the machine.
 
 ## Licence and support

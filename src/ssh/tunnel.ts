@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Client, ConnectConfig } from 'ssh2';
 import { SshTunnelOptions } from '../types';
+import { toUserError } from '../userError';
 import { HostKeyVerdict, checkHostKey, fingerprint, preferredAlgorithms } from './hostKeys';
 import { HostTrust } from './hostTrust';
 
@@ -12,8 +13,15 @@ export interface SshTunnel {
   localPort: number;
   /** False once the SSH session has ended; the tunnel does not reconnect. */
   isAlive(): boolean;
+  /**
+   * Why the SSH server did not reach the database on the last attempt. The
+   * driver only sees that its connection was closed.
+   */
+  failure(): Error | undefined;
   dispose(): Promise<void>;
 }
+
+const ADMINISTRATIVELY_PROHIBITED = 1;
 
 /**
  * Open an SSH connection and a loopback TCP server that forwards every
@@ -33,14 +41,16 @@ export async function openSshTunnel(
   const client = await connectVerified(options, secret, trust);
   const sockets = new Set<net.Socket>();
   let alive = true;
+  let failure: Error | undefined;
 
-  const server = net.createServer((socket) => {
+  const server = net.createServer({ noDelay: true }, (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
     // The driver can hang up before the channel is open.
     socket.on('error', () => socket.destroy());
 
     client.forwardOut('127.0.0.1', socket.remotePort ?? 0, targetHost, targetPort, (error, stream) => {
+      failure = error && forwardingError(error, `${targetHost}:${targetPort}`);
       if (error || socket.destroyed) {
         stream?.destroy();
         socket.destroy();
@@ -77,6 +87,7 @@ export async function openSshTunnel(
   return {
     localPort: (server.address() as net.AddressInfo).port,
     isAlive: () => alive,
+    failure: () => failure,
     dispose: async () => {
       stop();
       client.end();
@@ -112,14 +123,21 @@ async function connectVerified(
     };
     const preferred = preferredAlgorithms(known);
     if (preferred.length > 0) {
-      config.algorithms = { serverHostKey: { prepend: preferred as never, append: [], remove: [] } };
+      // Applied in this order. ssh2 leaves an algorithm that is already on its
+      // list where it is, so take these off before putting them in front.
+      config.algorithms = {
+        serverHostKey: { remove: preferred as never, prepend: preferred as never, append: [] },
+      };
     }
 
     try {
       return await connect(config);
     } catch (error) {
       if (!refused) {
-        throw new Error(`SSH connection failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (options.authMethod === 'password' && !secret && isLoginFailure(error)) {
+          throw new Error("Enter the SSH password in the connection's SSH settings.");
+        }
+        throw new Error(`SSH connection failed: ${toUserError(error).message}`, { cause: error });
       }
       if (refused.verdict !== 'unknown') {
         throw new Error(
@@ -137,8 +155,20 @@ async function connectVerified(
   }
 }
 
+function isLoginFailure(error: unknown): boolean {
+  return (error as { level?: string }).level === 'client-authentication';
+}
+
 function connect(config: ConnectConfig): Promise<Client> {
   const client = new Client();
+  // Some servers want the password as the answer to a question. More than one
+  // hidden question is about something else, such as a one-time code.
+  let asked = false;
+  client.on('keyboard-interactive', (_name, _instructions, _language, prompts, answer) => {
+    const forPassword = !asked && prompts.length === 1 && !prompts[0].echo;
+    asked = true;
+    answer(forPassword ? [config.password!] : []);
+  });
   return new Promise((resolve, reject) => {
     // Stays attached: an error without a listener would take the host down.
     client.on('error', (error) => {
@@ -146,9 +176,22 @@ function connect(config: ConnectConfig): Promise<Client> {
       reject(error);
     });
     client.once('close', () => reject(new Error('The server closed the connection.')));
-    client.once('ready', () => resolve(client));
+    client.once('ready', () => {
+      // Queries are small packets. Held back until the previous one has been
+      // acknowledged, each of them would take some 40 ms longer.
+      client.setNoDelay(true);
+      resolve(client);
+    });
     client.connect(config);
   });
+}
+
+function forwardingError(error: Error, target: string): Error {
+  if ((error as { reason?: unknown }).reason === ADMINISTRATIVELY_PROHIBITED) {
+    return new Error(`The SSH server does not allow connections to ${target}.`);
+  }
+  const reason = error.message.replace(/^\(SSH\) Channel open failure:\s*/, '');
+  return new Error(`The SSH server could not reach ${target}${reason && `: ${reason}`}.`);
 }
 
 function buildConnectConfig(options: SshTunnelOptions, secret: string | undefined): ConnectConfig {
@@ -162,7 +205,11 @@ function buildConnectConfig(options: SshTunnelOptions, secret: string | undefine
 
   switch (options.authMethod) {
     case 'password':
-      config.password = secret ?? '';
+      // Without one, the server is only asked whether it wants none.
+      if (secret) {
+        config.password = secret;
+        config.tryKeyboard = true;
+      }
       break;
 
     case 'key': {

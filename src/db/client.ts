@@ -5,8 +5,10 @@ import {
   InsertRowRequest,
   RawQueryResult,
   RawValue,
+  RowKey,
   RowUpdate,
   Scalar,
+  SchemaNode,
   TableInfo,
   TableQuery,
   TableQueryResult,
@@ -24,6 +26,12 @@ export interface SessionOptions {
 export interface RunOptions {
   /** Stop fetching after this many rows per result set. */
   maxRows: number;
+  /**
+   * The statement comes from a script file. It is sent as the UTF-8 it was
+   * read as, whatever the script's `SET NAMES` says, and may do what dumps do
+   * to recreate virtual tables, just as in the command-line clients.
+   */
+  scriptFile?: boolean;
 }
 
 /**
@@ -45,6 +53,9 @@ export interface DatabaseSession {
 
   /** Rows of one query, fetched as they are consumed. */
   stream(sql: string, params?: RawValue[]): AsyncIterable<RawValue[]>;
+
+  /** Table details as this session sees them, where another one might have to wait for its locks. */
+  getTableInfo?(schema: string, name: string): Promise<TableInfo>;
 
   /**
    * Apply row edits as one unit and return the changed columns as stored.
@@ -72,6 +83,9 @@ export interface DatabaseClient {
 
   listObjects(schema: string): Promise<DbObject[]>;
 
+  /** Every schema that has tables or views, with what is in it. */
+  listTree(): Promise<SchemaNode[]>;
+
   /** Every column of every table and view in a schema, for autocomplete. */
   listColumns(schema: string): Promise<Array<{ table: string; column: string; dataType: string }>>;
 
@@ -79,10 +93,15 @@ export interface DatabaseClient {
 
   getRelations(schema: string, name: string): Promise<TableRelations>;
 
-  queryTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<TableQueryResult>;
+  /** Rejects with {@link QueryCancelledError} and stops the query when aborted. */
+  queryTableRows(query: TableQuery, objectType: 'table' | 'view', signal?: AbortSignal): Promise<TableQueryResult>;
 
   /** Rows matching the query's filters, or undefined if counting took too long. */
-  countTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<number | undefined>;
+  countTableRows(
+    query: TableQuery,
+    objectType: 'table' | 'view',
+    signal?: AbortSignal,
+  ): Promise<number | undefined>;
 
   insertRow(request: InsertRowRequest): Promise<void>;
 
@@ -103,6 +122,14 @@ export interface DatabaseClient {
 /** Thrown when an edit was refused because the row is not what the user saw. */
 export class RowConflictError extends Error {
   override readonly name = 'RowConflictError';
+
+  constructor(
+    message: string,
+    /** The row that was refused. */
+    readonly key?: RowKey,
+  ) {
+    super(message);
+  }
 }
 
 /** Thrown for a statement the user cancelled. */

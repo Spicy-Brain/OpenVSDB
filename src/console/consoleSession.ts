@@ -1,9 +1,10 @@
 import { DatabaseClient, DatabaseSession, QueryCancelledError } from '../db/client';
+import { SqlDialect } from '../sql/identifier';
 import { buildUpdate } from '../sql/mutations';
 import { ScriptError, runStatements } from '../sql/scriptRunner';
-import { SqlStatement, classifyStatement } from '../sql/statements';
-import { RawQueryResult, RawValue } from '../types';
-import { EditableResult, ResultEdit, applyStored, findEditableResult, toRowUpdates } from './resultEditing';
+import { SqlStatement, changesSession, usedDatabase } from '../sql/statements';
+import { RawQueryResult, RawValue, TableInfo } from '../types';
+import { EditableResult, ResultEdit, applyStored, findEditableResult, putBack, toRowUpdates } from './resultEditing';
 
 export interface ConsoleResult {
   result: RawQueryResult;
@@ -21,6 +22,20 @@ export interface ConsoleRun {
   error?: ScriptError;
 }
 
+/** Cells of one result whose value changed. */
+export interface ChangedCells {
+  runId: number;
+  resultIndex: number;
+  rows: ResultEdit[];
+}
+
+/** A row of a result as it was before an edit that is not committed yet. */
+interface UncommittedRow {
+  resultIndex: number;
+  rowIndex: number;
+  before: RawValue[];
+}
+
 /**
  * The database side of one SQL console: a dedicated session that keeps its
  * transaction, current schema, and variables between runs, plus the results of
@@ -35,8 +50,14 @@ export class ConsoleSession {
   private lastRun: ConsoleRun = { id: 0, results: [] };
   /** The last `USE`, repeated on a new connection so scripts keep their target. */
   private useStatement: string | undefined;
+  /** Variables, settings or temporary tables were made that a new connection lacks. */
+  private sessionChanged = false;
+  private dialect: SqlDialect = 'mysql';
   /** A transaction was open when the connection went away. */
   private lostTransaction = false;
+  /** What {@link applyEdits} changed in the open transaction, oldest first. */
+  private uncommitted: UncommittedRow[] = [];
+  private rolledBack: ChangedCells[] = [];
 
   constructor(
     private readonly getClient: () => Promise<DatabaseClient>,
@@ -49,6 +70,11 @@ export class ConsoleSession {
 
   get transactionOpen(): boolean {
     return this.session?.transactionOpen ?? false;
+  }
+
+  /** The database chosen with `USE`, if it was. */
+  get database(): string | undefined {
+    return this.useStatement && usedDatabase(this.useStatement, this.dialect);
   }
 
   /** A result of the last run; older ones are gone. */
@@ -70,44 +96,65 @@ export class ConsoleSession {
     return lost;
   }
 
+  /** Edited cells that a rollback gave their old values back, once. */
+  takeRolledBackEdits(): ChangedCells[] {
+    return this.rolledBack.splice(0);
+  }
+
   async run(statements: SqlStatement[], options: { maxRows: number }): Promise<ConsoleRun> {
     return this.exclusive(async (work) => {
       const session = await this.ensureSession(work);
-      const usedBefore = this.useStatement;
       const { results, error } = await runStatements(session, statements, {
         maxRows: options.maxRows,
         isCancelled: () => work.cancelled || this.disposed,
       });
-      const completed = statements.slice(0, error?.statementIndex);
-      const lastUse = (upTo: SqlStatement[]) =>
-        upTo.findLast(({ sql }) => classifyStatement(sql, session.dialect).verb === 'USE')?.sql ?? usedBefore;
-      this.useStatement = lastUse(completed);
-      const client = await this.getClient();
-      this.lastRun = {
-        id: this.lastRun.id + 1,
-        error,
-        results: await Promise.all(
-          results.map(async (result) => {
-            const { sql } = statements[result.statementIndex];
-            const editable = await findEditableResult(result, sql, session.dialect, (schema, table) =>
-              client.getTableInfo(schema, table, 'table'),
-            );
-            const useStatement = lastUse(completed.slice(0, result.statementIndex));
-            return { result, sql, editable, useStatement };
-          }),
-        ),
-      };
+      const usedBefore = this.followSession(statements.slice(0, error?.statementIndex));
+      this.uncommitted = [];
+      this.lastRun = { id: this.lastRun.id + 1, error, results: [] };
+      const loadTable = this.tableLoader(session);
+      for (const result of results) {
+        const { sql } = statements[result.statementIndex];
+        const editable = await findEditableResult(result, sql, session.dialect, loadTable);
+        this.lastRun.results.push({ result, sql, editable, useStatement: usedBefore[result.statementIndex] });
+      }
       return this.lastRun;
+    });
+  }
+
+  /** Looks up each table once. */
+  private tableLoader(session: DatabaseSession): (schema: string, table: string) => Promise<TableInfo> {
+    const loaded = new Map<string, Promise<TableInfo>>();
+    return (schema, table) => {
+      const key = JSON.stringify([schema, table]);
+      const info =
+        loaded.get(key) ??
+        // Another connection would have to wait for the locks of this one.
+        (session.getTableInfo && session.isAlive()
+          ? session.getTableInfo(schema, table)
+          : this.getClient().then((client) => client.getTableInfo(schema, table, 'table')));
+      loaded.set(key, info);
+      return info;
+    };
+  }
+
+  /** Note what statements that ran leave behind. Returns the `USE` in effect before each. */
+  private followSession(completed: SqlStatement[]): Array<string | undefined> {
+    return completed.map(({ sql }) => {
+      const before = this.useStatement;
+      if (usedDatabase(sql, this.dialect) !== undefined) {
+        this.useStatement = sql;
+      }
+      this.sessionChanged ||= changesSession(sql, this.dialect);
+      return before;
     });
   }
 
   /** The UPDATE statements {@link applyEdits} would run. */
   previewEdits(runId: number, resultIndex: number, edits: ResultEdit[]): string[] {
     const { result, editable } = this.editableOf(runId, resultIndex);
-    const dialect = this.session?.dialect ?? 'mysql';
     return toRowUpdates(result, editable, edits).flatMap((update) => {
-      const statement = buildUpdate(dialect, editable.info, update);
-      return statement ? [`${statement.toLiteralSql(dialect)};`] : [];
+      const statement = buildUpdate(this.dialect, editable.info, update);
+      return statement ? [`${statement.toLiteralSql(this.dialect)};`] : [];
     });
   }
 
@@ -117,6 +164,10 @@ export class ConsoleSession {
       const { result, editable } = this.editableOf(runId, resultIndex);
       const session = await this.ensureSession(work);
       const stored = await session.applyUpdates(editable.info, toRowUpdates(result, editable, edits));
+      if (session.transactionOpen) {
+        const before = edits.map(({ rowIndex }) => ({ resultIndex, rowIndex, before: [...result.rows[rowIndex]] }));
+        this.uncommitted.push(...before);
+      }
       return applyStored(result, editable, edits, stored);
     });
   }
@@ -144,6 +195,9 @@ export class ConsoleSession {
     await this.exclusive(async () => {
       if (this.session?.transactionOpen) {
         await this.session.run(action, { maxRows: 0 });
+        if (action === 'COMMIT') {
+          this.uncommitted = [];
+        }
       }
     });
   }
@@ -195,6 +249,7 @@ export class ConsoleSession {
         if (this.session === session) {
           this.lostTransaction = hadTransaction;
           this.session = undefined;
+          this.undoEdits();
           this.onChange();
         }
       },
@@ -211,6 +266,14 @@ export class ConsoleSession {
       hadTransaction = session.transactionOpen;
     };
     this.session = session;
+    this.dialect = session.dialect;
+    if (this.sessionChanged) {
+      this.sessionChanged = false;
+      throw new Error(
+        'Nothing was run: the connection was closed, and with it the variables, settings and temporary tables that ' +
+          'were set here are gone. Run again to go on without them.',
+      );
+    }
     return session;
   }
 
@@ -229,6 +292,19 @@ export class ConsoleSession {
   }
 
   private watchTransaction: () => void = () => undefined;
+
+  /** The transaction the edits were made in is gone, and they with it. */
+  private undoEdits(): void {
+    const rows = new Map<number, ResultEdit[]>();
+    for (const { resultIndex, rowIndex, before } of this.uncommitted.reverse()) {
+      const changes = putBack(this.lastRun.results[resultIndex].result, rowIndex, before);
+      rows.set(resultIndex, [...(rows.get(resultIndex) ?? []), { rowIndex, changes }]);
+    }
+    this.uncommitted = [];
+    for (const [resultIndex, changed] of rows) {
+      this.rolledBack.push({ runId: this.lastRun.id, resultIndex, rows: changed });
+    }
+  }
 
   private async exclusive<T>(run: (work: Work) => Promise<T>): Promise<T> {
     const work = this.begin();
@@ -254,6 +330,9 @@ export class ConsoleSession {
     this.work = undefined;
     if (this.session) {
       this.watchTransaction();
+    }
+    if (!this.transactionOpen) {
+      this.undoEdits();
     }
     work.settle();
     this.onChange();
