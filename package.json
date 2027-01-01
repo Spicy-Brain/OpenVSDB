@@ -2,7 +2,7 @@
   "name": "openvsdb",
   "displayName": "OpenVSDB - MySQL & SQLite Client",
   "description": "Browse, edit and query MySQL and SQLite in VS Code. Review the SQL before it saves, keep production read-only, and open Laravel databases from .env.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "Snitzle",
   "icon": "media/icon.png",
   "galleryBanner": {
