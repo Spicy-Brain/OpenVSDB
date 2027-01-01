@@ -6,14 +6,19 @@ import {
   FolderMeta,
   MySqlConnectionInput,
   MySqlConnectionMeta,
+  MySqlServer,
   SqliteConnectionInput,
   SqliteConnectionMeta,
+  SshTunnelOptions,
 } from '../types';
+import { passwordTarget, sshSecretTarget } from './connectionInput';
 
 const CONNECTIONS_STATE_KEY = 'dbExplorer.connections';
 const FOLDERS_STATE_KEY = 'dbExplorer.folders';
 const MYSQL_PASSWORD_SECRET_PREFIX = 'dbExplorer.mysql.password.';
 const SSH_SECRET_PREFIX = 'dbExplorer.ssh.secret.';
+/** Starts the value of a secret that says what it is for. No password looks like this. */
+const LABELLED_SECRET = 'openvsdb:for:';
 
 export class ConnectionStore {
   constructor(private readonly context: vscode.ExtensionContext) {
@@ -112,18 +117,34 @@ export class ConnectionStore {
     await this.context.globalState.update(FOLDERS_STATE_KEY, applyOrder(folders, orderedIds));
   }
 
-  async getMySqlPassword(connectionId: string): Promise<string | undefined> {
-    return this.context.secrets.get(this.passwordSecretKey(connectionId));
+  /**
+   * The password that was entered for exactly this server. Settings change in
+   * the form, in other windows, and through Settings Sync, and none of that may
+   * send a password to another server.
+   */
+  async getMySqlPassword(connectionId: string, server: MySqlServer): Promise<string | undefined> {
+    return this.readSecret(this.passwordSecretKey(connectionId), passwordTarget(server), async () => {
+      const connection = await this.getConnection(connectionId);
+      return connection?.type === 'mysql' ? passwordTarget(connection) : undefined;
+    });
   }
 
-  /** SSH password or key passphrase for a connection's tunnel. */
-  async getSshSecret(connectionId: string): Promise<string | undefined> {
-    return this.context.secrets.get(this.sshSecretKey(connectionId));
+  /** The SSH password or key passphrase that was entered for exactly this tunnel. */
+  async getSshSecret(connectionId: string, tunnel: SshTunnelOptions | undefined): Promise<string | undefined> {
+    return this.readSecret(this.sshSecretKey(connectionId), sshSecretTarget(tunnel), async () => {
+      const connection = await this.getConnection(connectionId);
+      return connection?.type === 'mysql' ? sshSecretTarget(connection.sshTunnel) : undefined;
+    });
   }
 
   private async upsertMySqlConnection(input: MySqlConnectionInput): Promise<MySqlConnectionMeta> {
-    const items = await this.listConnections();
     const id = input.id ?? randomUUID();
+    // Looked up first: unlabelled ones belong to the settings before this.
+    const password =
+      input.password || (input.clearPassword ? undefined : await this.getMySqlPassword(id, input));
+    const sshSecret =
+      input.sshPassword || (input.clearSshPassword ? undefined : await this.getSshSecret(id, input.sshTunnel));
+    const items = await this.listConnections();
 
     const meta: MySqlConnectionMeta = {
       id,
@@ -144,18 +165,8 @@ export class ConnectionStore {
 
     await this.updateConnectionList(items, meta);
 
-    if (typeof input.password === 'string' && input.password.length > 0) {
-      await this.context.secrets.store(this.passwordSecretKey(id), input.password);
-    } else if (input.clearPassword) {
-      await this.context.secrets.delete(this.passwordSecretKey(id));
-    }
-
-    if (typeof input.sshPassword === 'string' && input.sshPassword.length > 0) {
-      await this.context.secrets.store(this.sshSecretKey(id), input.sshPassword);
-    } else if (input.clearSshPassword) {
-      await this.context.secrets.delete(this.sshSecretKey(id));
-    }
-
+    await this.storeSecret(this.passwordSecretKey(id), passwordTarget(input), password);
+    await this.storeSecret(this.sshSecretKey(id), sshSecretTarget(input.sshTunnel), sshSecret);
     return meta;
   }
 
@@ -190,6 +201,36 @@ export class ConnectionStore {
     }
 
     await this.context.globalState.update(CONNECTIONS_STATE_KEY, next);
+  }
+
+  /** A stored secret, if it is for `target`. Version 0.2 did not say what they are for; `savedTarget` does. */
+  private async readSecret(
+    key: string,
+    target: string | undefined,
+    savedTarget: () => Promise<string | undefined>,
+  ): Promise<string | undefined> {
+    const stored = await this.context.secrets.get(key);
+    if (!target || !stored) {
+      return undefined;
+    }
+    if (stored.startsWith(LABELLED_SECRET)) {
+      const [label, secret] = JSON.parse(stored.slice(LABELLED_SECRET.length)) as [string, string];
+      return label === target ? secret : undefined;
+    }
+    if ((await savedTarget()) !== target) {
+      return undefined;
+    }
+    await this.storeSecret(key, target, stored);
+    return stored;
+  }
+
+  /** Stores a secret with what it is for, or removes it when there is none. */
+  private async storeSecret(key: string, target: string | undefined, secret: string | undefined): Promise<void> {
+    if (target && secret) {
+      await this.context.secrets.store(key, LABELLED_SECRET + JSON.stringify([target, secret]));
+    } else {
+      await this.context.secrets.delete(key);
+    }
   }
 
   private passwordSecretKey(connectionId: string): string {

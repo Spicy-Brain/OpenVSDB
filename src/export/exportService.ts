@@ -1,15 +1,17 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { DatabaseClient, DatabaseSession } from '../db/client';
-import { SqlDialect } from '../sql/identifier';
+import { DatabaseClient } from '../db/client';
+import { SqlDialect, quoteQualifiedIdentifier } from '../sql/identifier';
 import { isReadOnlyStatement } from '../sql/statements';
 import { RawQueryResult, RawValue, RowData, TableInfo } from '../types';
-import { DumpOptions, ExportCancelledError, WriteText, dumpDatabase, tableDefinition, writeRows } from './databaseDump';
+import { toUserError } from '../userError';
+import { dumpDatabase, dumpTable } from './databaseDump';
+import { ExportCancelledError, ExportOptions, WriteText, checkCancelled, exec, withExportSession } from './dumpScript';
 import { EXPORT_FORMATS, ExportFormatSpec, ExportTable, renderExport, rowFormatter, uniqueColumnNames } from './extractors';
-import { sanitizeFileName, uniqueFileNames } from './fileNames';
+import { namesInUse, sanitizeFileName, uniqueFileNames } from './fileNames';
 import { writeFile } from './fileSink';
-import { ExportTarget, describeActiveView, rawRows, streamTableView } from './tableSource';
+import { ExportTarget, describeActiveView, insertableRows, rawRows, streamTableView } from './tableSource';
 
 export type { ExportTarget } from './tableSource';
 
@@ -26,20 +28,24 @@ export async function promptAndExportTable(
   selection: RowData[],
 ): Promise<string | undefined> {
   const scope = await pickScope(selection.length, describeActiveView(target));
-  const format = scope && (await pickFormat());
+  const definesTable = scope === 'table' && target.objectType === 'table';
+  const format = scope && (await pickFormat(definesTable ? 'SQL (CREATE + INSERTs)' : undefined));
   if (!format) {
     return undefined;
   }
 
-  const produce = async (write: WriteText, options: DumpOptions): Promise<number> => {
+  const produce = async (write: WriteText, options: ExportOptions): Promise<number> => {
     if (scope === 'table') {
       return exportWholeTable(client, target, format, write, options);
     }
     const { info, rows } =
       scope === 'page'
-        ? await client.queryTableRows(target, target.objectType)
+        ? await client.queryTableRows(target, target.objectType, options.signal)
         : { info: await client.getTableInfo(target.schema, target.table, target.objectType), rows: selection };
-    await write(renderExport(format.format, exportTable(info), rawRows(info, rows), client.dialect));
+    const data =
+      format.format === 'sql' ? insertableRows(info, rows) : { columns: columnNames(info), rows: rawRows(info, rows) };
+    const table = { name: info.name, columns: data.columns };
+    await write(renderExport(format.format, table, data.rows, client.dialect));
     return rows.length;
   };
 
@@ -48,13 +54,14 @@ export async function promptAndExportTable(
 
 /**
  * Export one result of a query run. Returns a status message, or undefined if
- * the user cancelled.
+ * the user cancelled. `cancel` stops the query that `runAgain` started.
  */
 export async function promptAndExportQueryResult(
   dialect: SqlDialect,
   result: RawQueryResult,
   sql: string,
   runAgain: () => AsyncIterable<RawValue[]>,
+  cancel?: () => unknown,
 ): Promise<string | undefined> {
   // The console stops at its row limit, but an export usually wants everything.
   let everything = false;
@@ -72,7 +79,7 @@ export async function promptAndExportQueryResult(
     everything = scope.everything;
   }
 
-  const format = await pickFormat('SQL INSERTs');
+  const format = await pickFormat();
   if (!format) {
     return undefined;
   }
@@ -92,6 +99,7 @@ export async function promptAndExportQueryResult(
   const table = { name, columns: uniqueColumnNames(result.columns) };
   return deliver(format, 'query-result', async (write, options) => {
     if (everything) {
+      options.signal?.addEventListener('abort', () => void cancel?.());
       return writeFormatted(format, dialect, table, runAgain(), write, options);
     }
     await write(renderExport(format.format, table, result.rows, dialect));
@@ -156,21 +164,55 @@ async function exportAsCsvFolder(
     return undefined;
   }
 
-  return withExportProgress(`Exporting "${connectionName}" as CSV…`, async (options) => {
-    const objects = await client.listObjects(schema);
-    const fileNames = uniqueFileNames(objects.map((object) => `${schema}.${object.name}`));
-    await withSession(client, async (session) => {
+  const objects = await client.listObjects(schema);
+  const fileNames = uniqueFileNames(objects.map((object) => `${schema}.${object.name}`)).map((name) => `${name}.csv`);
+  if (!(await confirmReplacing(folder, fileNames))) {
+    return undefined;
+  }
+
+  return withExportProgress(`Exporting "${connectionName}" as CSV…`, (options) =>
+    withExportSession(client, options, async (session) => {
+      let exported = 0;
       for (const [index, object] of objects.entries()) {
+        checkCancelled(options);
         options.onProgress?.(object.name);
-        const info = await client.getTableInfo(schema, object.name, object.type);
-        const uri = vscode.Uri.joinPath(folder, `${fileNames[index]}.csv`);
-        await writeFile(uri, (write) =>
-          writeFormatted(EXPORT_FORMATS[0], session.dialect, exportTable(info), streamTableView(session, info, {}), write, options),
-        );
+        const uri = vscode.Uri.joinPath(folder, fileNames[index]);
+        try {
+          if (object.type === 'view') {
+            // Says what is wrong with it, if anything is.
+            await exec(session, `SELECT 1 FROM ${quoteQualifiedIdentifier(session.dialect, schema, object.name)} LIMIT 0`);
+          }
+          const info = await client.getTableInfo(schema, object.name, object.type);
+          const table = { name: info.name, columns: columnNames(info) };
+          await writeFile(uri, (write) =>
+            writeFormatted(EXPORT_FORMATS[0], session.dialect, table, streamTableView(session, info, {}), write, options),
+          );
+          exported += 1;
+        } catch (error) {
+          // A view whose table is gone must not keep the others from being exported.
+          if (object.type !== 'view' || options.signal?.aborted || !session.isAlive()) {
+            throw error;
+          }
+          options.onWarning?.(`View "${object.name}" was not exported: ${toUserError(error).message}`);
+        }
       }
-    });
-    return `Exported ${count(objects.length, 'table')} as CSV to ${folder.fsPath}.`;
-  });
+      return `Exported ${count(exported, 'table')} as CSV to ${folder.fsPath}.`;
+    }),
+  );
+}
+
+async function confirmReplacing(folder: vscode.Uri, fileNames: string[]): Promise<boolean> {
+  const existing = await vscode.workspace.fs.readDirectory(folder);
+  const replaced = namesInUse(fileNames, existing.map(([name]) => name));
+  if (replaced.length === 0) {
+    return true;
+  }
+  const choice = await vscode.window.showWarningMessage(
+    `Replace ${count(replaced.length, 'file')} in ${folder.fsPath}?`,
+    { modal: true, detail: listOf(replaced) },
+    'Replace',
+  );
+  return choice === 'Replace';
 }
 
 async function exportWholeTable(
@@ -178,25 +220,16 @@ async function exportWholeTable(
   target: ExportTarget,
   format: ExportFormatSpec,
   write: WriteText,
-  options: DumpOptions,
+  options: ExportOptions,
 ): Promise<number> {
+  if (format.format === 'sql') {
+    return dumpTable(client, target, write, options);
+  }
   const info = await client.getTableInfo(target.schema, target.table, target.objectType);
-  return withSession(client, async (session) => {
-    if (format.format !== 'sql') {
-      return writeFormatted(format, client.dialect, exportTable(info), streamTableView(session, info, target), write, options);
-    }
-    if (target.objectType === 'view') {
-      return writeRows(session, info, write, options, [], target);
-    }
-    const definition = await tableDefinition(session, target.schema, target.table);
-    await write(`${definition.create};\n\n`);
-    const written = await writeRows(session, info, write, options, [], target);
-    // Triggers must not fire for the rows above.
-    for (const statement of definition.afterData) {
-      await write(`\n${statement};\n`);
-    }
-    return written;
-  });
+  const table = { name: info.name, columns: columnNames(info) };
+  return withExportSession(client, options, (session) =>
+    writeFormatted(format, client.dialect, table, streamTableView(session, info, target), write, options),
+  );
 }
 
 async function writeFormatted(
@@ -205,15 +238,13 @@ async function writeFormatted(
   table: ExportTable,
   rows: AsyncIterable<RawValue[]>,
   write: WriteText,
-  options: DumpOptions,
+  options: ExportOptions,
 ): Promise<number> {
   const formatter = rowFormatter(format.format, table, dialect);
   let index = 0;
   await write(formatter.header);
   for await (const row of rows) {
-    if (options.isCancelled?.()) {
-      throw new ExportCancelledError();
-    }
+    checkCancelled(options);
     await write(formatter.row(row, index));
     index += 1;
     if (index % 1000 === 0) {
@@ -224,15 +255,15 @@ async function writeFormatted(
   return index;
 }
 
-function exportTable(info: TableInfo): ExportTable {
-  return { name: info.name, columns: info.columns.map((column) => column.name) };
+function columnNames(info: TableInfo): string[] {
+  return info.columns.map((column) => column.name);
 }
 
 /** Ask where the export goes, then run it there. */
 async function deliver(
   format: ExportFormatSpec,
   name: string,
-  produce: (write: WriteText, options: DumpOptions) => Promise<number>,
+  produce: (write: WriteText, options: ExportOptions) => Promise<number>,
 ): Promise<string | undefined> {
   const destination = await vscode.window.showQuickPick(
     [
@@ -272,32 +303,46 @@ async function deliver(
 /** Resolves to undefined when the user cancels the running export. */
 async function withExportProgress(
   title: string,
-  run: (options: DumpOptions) => Promise<string>,
+  run: (options: ExportOptions) => Promise<string>,
 ): Promise<string | undefined> {
-  return vscode.window.withProgress(
+  const warnings: string[] = [];
+  const outcome = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title, cancellable: true },
     async (progress, token) => {
+      const controller = new AbortController();
+      token.onCancellationRequested(() => controller.abort());
       try {
         return await run({
           onProgress: (message) => progress.report({ message }),
-          isCancelled: () => token.isCancellationRequested,
+          onWarning: (message) => warnings.push(message),
+          signal: controller.signal,
         });
       } catch (error) {
-        if (error instanceof ExportCancelledError) {
+        if (error instanceof ExportCancelledError || controller.signal.aborted) {
           return undefined;
         }
         throw error;
       }
     },
   );
+  if (outcome !== undefined && warnings.length > 0) {
+    void showWarnings(warnings);
+  }
+  return outcome;
 }
 
-async function withSession<T>(client: DatabaseClient, work: (session: DatabaseSession) => Promise<T>): Promise<T> {
-  const session = await client.openSession({ readOnly: true });
-  try {
-    return await work(session);
-  } finally {
-    await session.dispose();
+async function showWarnings(warnings: string[]): Promise<void> {
+  if (warnings.length === 1) {
+    await vscode.window.showWarningMessage(warnings[0]);
+    return;
+  }
+  const showAll = 'Show all';
+  const summary = `The export finished with ${warnings.length} warnings. ${warnings[0]}`;
+  if ((await vscode.window.showWarningMessage(summary, showAll)) === showAll) {
+    await vscode.window.showWarningMessage(`The export finished with ${warnings.length} warnings.`, {
+      modal: true,
+      detail: listOf(warnings),
+    });
   }
 }
 
@@ -334,7 +379,8 @@ async function pickFormat(sqlLabel?: string): Promise<ExportFormatSpec | undefin
     label: entry.format === 'sql' && sqlLabel ? sqlLabel : entry.label,
     entry,
   }));
-  return (await vscode.window.showQuickPick(items, { placeHolder: 'Export format' }))?.entry;
+  const choice = await vscode.window.showQuickPick(items, { placeHolder: 'Export format' });
+  return choice && { ...choice.entry, label: choice.label };
 }
 
 function suggestedUri(fileName: string): vscode.Uri {
@@ -344,4 +390,10 @@ function suggestedUri(fileName: string): vscode.Uri {
 
 function count(amount: number, noun: string): string {
   return `${amount.toLocaleString()} ${noun}${amount === 1 ? '' : 's'}`;
+}
+
+/** One per line, as far as a dialog can show them. */
+function listOf(lines: string[], limit = 15): string {
+  const rest = lines.length - limit;
+  return [...lines.slice(0, limit), ...(rest > 0 ? [`…and ${rest.toLocaleString()} more.`] : [])].join('\n');
 }

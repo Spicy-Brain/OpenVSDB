@@ -37,7 +37,7 @@ export function streamTableView(
   info: TableInfo,
   view: Pick<ExportTarget, 'sort' | 'filters' | 'where'>,
 ): AsyncIterable<RawValue[]> {
-  const { sql, params } = buildTableSelect(session.dialect, info, view);
+  const { sql, params } = buildTableSelect(session.dialect, info, view, { readOnly: session.readOnly });
   return session.stream(sql, params);
 }
 
@@ -48,4 +48,18 @@ export function rawRows(info: TableInfo, rows: RowData[]): RawValue[][] {
       fromScalar(row.values[column.name] ?? null, row.binary?.includes(column.name) ?? false),
     ),
   );
+}
+
+/** Grid rows for INSERT statements, without what the database computes itself. */
+export function insertableRows(info: TableInfo, rows: RowData[]): { columns: string[]; rows: RawValue[][] } {
+  const columns = info.columns.filter((column) => !column.isGenerated);
+  const values = rawRows({ ...info, columns }, rows);
+  // The grid shows spatial values in a form the database does not read back.
+  const lossy = columns.find((column, index) => !column.isEditable && values.some((row) => row[index] !== null));
+  if (lossy) {
+    throw new Error(
+      `Column "${lossy.name}" holds spatial values. As SQL, they can only be exported with the entire table.`,
+    );
+  }
+  return { columns: columns.map((column) => column.name), rows: values };
 }

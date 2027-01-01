@@ -1,9 +1,12 @@
 import * as vscode from 'vscode';
+import { DatabaseClient } from '../db/client';
 import { DbClientManager } from '../db/clientManager';
-import { toScalar } from '../db/valueCodec';
 import { isReadOnlyStatement, splitStatements } from '../sql/statements';
+import { matchName } from '../state/connectionLookup';
 import { ConnectionStore } from '../state/connectionStore';
-import { ConnectionMeta, RawQueryResult } from '../types';
+import { ConnectionMeta } from '../types';
+import { toUserError } from '../userError';
+import { chooseConnection, describeQuery, describeResult } from './toolText';
 
 const QUERY_ROW_CAP = 100;
 const QUERY_TIMEOUT_MS = 30_000;
@@ -24,17 +27,33 @@ export function registerLanguageModelTools(
     return;
   }
 
-  const resolve = (nameOrId: string | undefined) => resolveConnection(connectionStore, nameOrId);
+  const resolve = async (nameOrId: string | undefined) =>
+    chooseConnection(await connectionStore.listConnections(), nameOrId);
+
+  /** The client, unless the user cancels first: a server that is away takes long to give up on. */
+  const open = async ({ id }: ConnectionMeta, token: vscode.CancellationToken): Promise<DatabaseClient> => {
+    let listening: vscode.Disposable | undefined;
+    const cancelled = new Promise<never>((_, reject) => {
+      listening = token.onCancellationRequested(() => reject(new vscode.CancellationError()));
+    });
+    try {
+      return await Promise.race([clientManager.getClient(id), cancelled]);
+    } catch (error) {
+      throw error instanceof vscode.CancellationError ? error : new Error(toUserError(error).message, { cause: error });
+    } finally {
+      listening?.dispose();
+    }
+  };
 
   context.subscriptions.push(
     vscode.lm.registerTool<{ connection?: string }>('openvsdb_listSchemas', {
-      async invoke(options) {
+      async invoke(options, token) {
         const resolved = await resolve(options.input.connection);
         if (typeof resolved === 'string') {
           return textResult(resolved);
         }
 
-        const client = await clientManager.getClient(resolved.id);
+        const client = await open(resolved, token);
         const lines: string[] = [`Connection "${resolved.name}" (${resolved.type}):`];
         for (const schema of await client.listSchemas()) {
           const objects = await client.listObjects(schema);
@@ -49,17 +68,15 @@ export function registerLanguageModelTools(
     vscode.lm.registerTool<{ connection?: string; schema?: string; table: string }>(
       'openvsdb_describeTable',
       {
-        async invoke(options) {
+        async invoke(options, token) {
           const resolved = await resolve(options.input.connection);
           if (typeof resolved === 'string') {
             return textResult(resolved);
           }
 
-          const client = await clientManager.getClient(resolved.id);
+          const client = await open(resolved, token);
           const schema = options.input.schema ?? defaultSchema(resolved);
-          const object = (await client.listObjects(schema)).find(
-            (item) => item.name.toLowerCase() === options.input.table.toLowerCase(),
-          );
+          const [object] = matchName(await client.listObjects(schema), options.input.table);
           if (!object) {
             return textResult(`No table or view named "${options.input.table}" in ${schema}.`);
           }
@@ -90,14 +107,13 @@ export function registerLanguageModelTools(
     ),
 
     vscode.lm.registerTool<{ connection?: string; sql: string }>('openvsdb_query', {
-      prepareInvocation(options) {
+      async prepareInvocation(options) {
+        const { connection, sql } = options.input;
         return {
           invocationMessage: 'Running read-only SQL query',
           confirmationMessages: {
             title: 'Run read-only query',
-            message: new vscode.MarkdownString(
-              `Run against **${options.input.connection ?? 'the default connection'}**:\n\n\`\`\`sql\n${options.input.sql}\n\`\`\``,
-            ),
+            message: new vscode.MarkdownString(describeQuery(await resolve(connection), sql)),
           },
         };
       },
@@ -107,7 +123,7 @@ export function registerLanguageModelTools(
           return textResult(resolved);
         }
 
-        const client = await clientManager.getClient(resolved.id);
+        const client = await open(resolved, token);
         const [statement] = splitStatements(options.input.sql, client.dialect);
         if (!statement || !isReadOnlyStatement(options.input.sql, client.dialect)) {
           return textResult(
@@ -132,57 +148,6 @@ export function registerLanguageModelTools(
       },
     }),
   );
-}
-
-function describeResult(result: RawQueryResult | undefined, connectionName: string): string {
-  if (!result || result.columns.length === 0) {
-    return 'The statement returned no result set.';
-  }
-  const line = (cells: string[]) =>
-    `| ${cells.map((cell) => cell.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')).join(' | ')} |`;
-  return [
-    line(result.columns),
-    `| ${result.columns.map(() => '---').join(' | ')} |`,
-    ...result.rows.map((row) => line(row.map((value) => String(toScalar(value) ?? 'NULL')))),
-    '',
-    ...(result.truncated ? [`(truncated: only the first ${result.rowCount} rows are shown)`] : []),
-    `${result.rowCount} row(s) in ${result.durationMs}ms on "${connectionName}".`,
-  ].join('\n');
-}
-
-/**
- * Find the connection a tool call refers to. With one saved connection it is
- * implicit; otherwise an unmatched or missing name returns instructions (as a
- * string) that the model can act on.
- */
-async function resolveConnection(
-  store: ConnectionStore,
-  nameOrId: string | undefined,
-): Promise<ConnectionMeta | string> {
-  const connections = await store.listConnections();
-  if (connections.length === 0) {
-    return 'No database connections are configured in OpenVSDB.';
-  }
-
-  if (!nameOrId) {
-    if (connections.length === 1) {
-      return connections[0];
-    }
-    return `Multiple connections exist — call again with "connection" set to one of: ${connections
-      .map((connection) => `"${connection.name}"`)
-      .join(', ')}.`;
-  }
-
-  const needle = nameOrId.toLowerCase();
-  const match = connections.find(
-    (connection) => connection.id === nameOrId || connection.name.toLowerCase() === needle,
-  );
-  if (!match) {
-    return `No connection named "${nameOrId}". Available: ${connections
-      .map((connection) => `"${connection.name}"`)
-      .join(', ')}.`;
-  }
-  return match;
 }
 
 function defaultSchema(connection: ConnectionMeta): string {

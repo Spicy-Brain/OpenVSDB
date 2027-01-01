@@ -10,8 +10,8 @@ The maintainer migrated from IntelliJ/DataGrip and most misses its database inte
 - **Table grid** — `TablePanelManager` + `media/tablePanel.js` (Tabulator, VS Code-themed via `media/tabulator-vscode.css`); rebuildless data refreshes (`replaceData`), multi-filter chips ANDed with a raw WHERE.
 - **SQL documents** — `src/console/`: a `ConsoleManager` binds `.sql` editors to connections; each gets a `SqlConsole` with its own `ConsoleSession` (dedicated connection, transaction, current database) and a results panel (`media/queryPanel.js`).
 - **Clients** — `DatabaseClient` over `mysqlClient` / `sqliteClient` for the tree and grids, `DatabaseSession` for anything that needs one connection: documents, imports, exports. SQLite runs in a forked process (`sqliteHost.ts`), so slow queries never block the extension host and can be cancelled.
-- **SQL** — `src/sql/`: one lexer under statement splitting, read-only checks, completion, and editable results. No VS Code imports; unit-tested.
-- **Export** — `src/export/`: streamed formats (CSV/TSV/JSON/SQL/Markdown) and whole-database dumps with triggers, routines, and views in dependency order.
+- **SQL** — `src/sql/`: one lexer under statement splitting, read-only checks, completion, the SQL for reading and changing rows, and editable results. No VS Code imports; unit-tested.
+- **Export** — `src/export/`: streamed formats (CSV/TSV/JSON/SQL/Markdown) and whole-database dumps (`mysqlDump.ts`, `sqliteDump.ts`) with triggers, routines, and views in dependency order. Dumps have to load with the engines' own clients too.
 - **Webview assets** — esbuild-bundled (`dist/*`); browser harness under `dev/` (`npm run dev`) speaks the real protocol with fixtures.
 
 ## Shipped
@@ -71,6 +71,10 @@ The maintainer migrated from IntelliJ/DataGrip and most misses its database inte
 
 ## Later
 
+- Large values: send shortened ones to the grid and fetch the rest on demand. Tables that store files take seconds to open.
+- Grid: move between cells with the arrow keys; keep staged edits when the window reloads.
+- Import: stream files, which today have to fit in memory (about 511 MB).
+- Writable MySQL sessions with `NO_BACKSLASH_ESCAPES`: the lexer still reads backslashes as escapes.
 - Results v2: EXPLAIN visualizer, more result-grid copy actions.
 - Change values v2: type-aware inline editors (date/boolean pickers).
 - Import v2: CSV/TSV/JSON → table with column-mapping UI and batched transactional inserts.

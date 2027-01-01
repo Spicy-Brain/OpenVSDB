@@ -1,23 +1,13 @@
-# Ship: dist/ (bundled extension + webview assets), media/main.css and the
-# icons (loaded at runtime), and production node_modules
-# (mysql2/ssh2 stay external to the bundle).
-.vscode/**
-.vscode-test/**
-.claude/**
-.github/**
-src/**
-out/**
-test/**
-dev/**
-docs/**
-media/**
+# Ships only what is listed here. Everything from node_modules is bundled into
+# dist/, and package.json and README.md always go along.
+**
+!CHANGELOG.md
+!LICENSE
+!THIRD_PARTY_NOTICES.txt
+!dist/**/*.js
+!dist/*.css
+!dist/util/pagent.exe
 !media/main.css
 !media/database.svg
 !media/activity-bar.svg
 !media/icon.png
-esbuild.js
-tsconfig.json
-ROADMAP.md
-CONTRIBUTING.md
-.gitignore
-**/*.map

@@ -1,19 +1,42 @@
 :root {
-  --accent: var(--vscode-button-background, #2b8f78);
-  --accent-fg: var(--vscode-button-foreground, #ffffff);
-  --accent-soft: color-mix(in srgb, var(--vscode-button-background, #2b8f78) 30%, transparent);
-  --danger: var(--vscode-inputValidation-errorBorder, #b54d4d);
+  --accent: var(--vscode-button-background, #0078d4);
+  /* The green that light themes give a passed test is too pale to read. */
+  --success: var(--vscode-charts-green, #3fb950);
+  --danger: var(--vscode-charts-red, #f14c4c);
+  --warning: var(--vscode-editorWarning-foreground, #cca700);
+  --muted: var(--vscode-descriptionForeground);
   --panel-border: color-mix(in srgb, var(--vscode-panel-border) 70%, transparent);
+  /* Many themes give fields no border and rely on their fill. */
+  --field-border: var(
+    --vscode-input-border,
+    var(--vscode-settings-textInputBorder, var(--vscode-dropdown-border, transparent))
+  );
+  --card: color-mix(in srgb, var(--vscode-editorWidget-background) 90%, transparent);
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --control-height: 32px;
-  --control-padding-inline: 12px;
+  --control-height: 28px;
+  --radius: 4px;
+  /* VS Code paints the track in the editor's colour, a dark strip on cards and dialogs. */
+  scrollbar-color: var(--vscode-scrollbarSlider-background) transparent;
+}
+
+/* Lets the browser draw checkboxes, select arrows, and scrollbars to match. The
+   light high contrast theme carries both high contrast classes. */
+body.vscode-dark,
+body.vscode-high-contrast {
+  color-scheme: dark;
+}
+
+body.vscode-light,
+body.vscode-high-contrast-light {
+  color-scheme: light;
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
 }
 
 [hidden] {
@@ -26,104 +49,190 @@ body {
   color: var(--vscode-foreground);
   background: var(--vscode-sideBar-background);
   font-family: var(--vscode-font-family);
-  font-size: 12px;
+  font-size: var(--vscode-font-size, 13px);
 }
 
 body[data-surface='panel'] {
   background: var(--vscode-editor-background);
 }
 
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-
-.root {
-  padding: var(--space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.toolbar {
-  display: flex;
-  gap: var(--space-2);
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-#tableControls {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.toolbarTitle {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 220px;
-}
-
-.panel {
-  background: color-mix(in srgb, var(--vscode-editorWidget-background) 92%, transparent);
-  border: 1px solid var(--panel-border);
-  border-radius: 8px;
-  padding: var(--space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.panelHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-}
-
 h1,
 h2 {
   margin: 0;
-}
-
-h1 {
-  font-size: 18px;
+  font-size: 1.15em;
   font-weight: 600;
 }
 
 h2 {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: inherit;
 }
 
-.formGrid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-3);
-  align-items: start;
+.muted {
+  color: var(--muted);
 }
 
-/* Vertical rhythm for stacked form sections (connection modal). */
-.fieldStack {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.formDetails > summary {
+/* Buttons. The kinds differ only in what they set these two to. */
+button {
+  --fill: var(--accent);
+  --fill-hover: var(--vscode-button-hoverBackground, var(--accent));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 0 10px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: var(--radius);
+  background: var(--fill);
+  color: var(--vscode-button-foreground, #ffffff);
+  font: inherit;
+  white-space: nowrap;
   cursor: pointer;
-  user-select: none;
-  font-weight: 600;
-  padding: var(--space-1) 0;
 }
 
-.formDetails[open] > summary {
-  margin-bottom: var(--space-2);
+button.secondary {
+  --fill: var(--vscode-button-secondaryBackground, transparent);
+  --fill-hover: var(--vscode-button-secondaryHoverBackground, var(--fill));
+  border-color: var(--vscode-button-secondaryBorder, var(--vscode-button-border, transparent));
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+}
+
+button.danger:not(.iconBtn) {
+  --fill: var(--vscode-statusBarItem-errorBackground, transparent);
+  --fill-hover: var(--fill);
+  border-color: var(--danger);
+  color: var(--vscode-statusBarItem-errorForeground, #ffffff);
+}
+
+/* Buttons that look like an icon or a row of a list until pointed at. */
+.iconBtn,
+.dragHandle,
+.folderToggle,
+.treeObject,
+.menuItem,
+.dbx-fk-link {
+  --fill: transparent;
+  --fill-hover: var(--vscode-list-hoverBackground);
+  min-height: 0;
+  padding: 0;
+  border-color: transparent;
+  color: inherit;
+}
+
+.iconBtn {
+  --fill-hover: var(--vscode-toolbar-hoverBackground);
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+}
+
+button:hover {
+  background: var(--fill-hover);
+}
+
+.iconBtn.danger:hover {
+  color: var(--danger);
+}
+
+button[aria-pressed='true'] {
+  --fill: var(--vscode-inputOption-activeBackground);
+  --fill-hover: var(--fill);
+  border-color: var(--vscode-inputOption-activeBorder, transparent);
+  color: var(--vscode-inputOption-activeForeground);
+}
+
+button:is(:disabled, [aria-disabled='true']) {
+  --fill-hover: var(--fill);
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Fields. Scoped away from .tabulator: the grid injects its own inputs
+   (row-selection checkboxes, inline cell editors) that must not inherit
+   form-control chrome. :where() keeps specificity at plain-element level so
+   single-class overrides (.compactSelect etc.) still win. */
+input:where(:not(.tabulator *)),
+select:where(:not(.tabulator *)),
+textarea:where(:not(.tabulator *)),
+.searchBox,
+.findBox {
+  width: 100%;
+  min-height: var(--control-height);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius);
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+select:where(:not(.tabulator *)) {
+  padding: 0 var(--space-1);
+  border-color: var(--vscode-dropdown-border, var(--field-border));
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+}
+
+/* Shows that a long path or placeholder goes on. */
+input {
+  text-overflow: ellipsis;
+}
+
+textarea:where(:not(.tabulator *)) {
+  min-height: calc(3 * var(--control-height));
+  padding: 5px var(--space-2);
+  resize: vertical;
+}
+
+::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+  opacity: 1;
+}
+
+input[type='checkbox'] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* Its button colour is the background colour, which would hide a ticked box. */
+.vscode-high-contrast input[type='checkbox'] {
+  accent-color: var(--vscode-contrastActiveBorder);
+}
+
+/* A field with an icon inside; the frame is around both. */
+.searchBox,
+.findBox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.searchBox .codicon,
+.findBox .codicon {
+  color: var(--muted);
+}
+
+.searchBox input,
+.findBox input {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.findBox {
+  flex: 0 1 180px;
+  min-width: 100px;
+}
+
+.compactSelect {
+  flex: none;
+  width: auto;
 }
 
 label {
@@ -132,328 +241,307 @@ label {
   gap: var(--space-1);
 }
 
-.checkboxField {
+.checkboxField,
+.rowLimit {
   flex-direction: row;
   align-items: center;
   gap: var(--space-2);
 }
 
-.inlineInput {
-  display: flex;
-  gap: var(--space-2);
-  align-items: stretch;
-}
-
-.inlineInput > * {
+fieldset {
   min-width: 0;
-}
-
-.envSelectRow {
-  align-items: center;
-}
-
-.envSelectRow select {
-  flex: 1 1 auto;
-}
-
-/* Scoped away from .tabulator: the grid injects its own inputs (row-selection
-   checkboxes, inline cell editors) that must not inherit form-control chrome.
-   :where() keeps specificity at plain-element level so single-class overrides
-   (.compactSelect etc.) still win. */
-input:where(:not(.tabulator *)),
-select:where(:not(.tabulator *)),
-textarea {
-  border: 1px solid color-mix(in srgb, var(--vscode-input-border) 80%, transparent);
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  min-height: var(--control-height);
-  padding: 0 10px;
-  border-radius: 6px;
-  width: 100%;
-}
-
-input[type='checkbox'] {
-  min-height: 0;
-  width: 16px;
-  height: 16px;
+  margin: 0;
   padding: 0;
-  accent-color: var(--accent);
+  border: none;
 }
 
-textarea {
-  min-height: calc(var(--control-height) * 2);
-  padding: var(--space-2) 10px;
+/* Rows of lists and menus. High contrast themes mark them with an outline. */
+.iconBtn:hover:not(:disabled),
+.treeObject:hover,
+.treeFolderHeader:hover,
+.treeSchema summary:hover {
+  outline: 1px dashed var(--vscode-contrastActiveBorder, transparent);
+  outline-offset: -1px;
 }
 
-button {
-  border: 1px solid transparent;
-  border-radius: 6px;
-  min-height: var(--control-height);
-  min-width: 96px;
-  padding: 0 var(--control-padding-inline);
-  background: var(--accent);
-  color: var(--accent-fg);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  white-space: nowrap;
+.treeObject.selected {
+  --fill: var(--vscode-list-activeSelectionBackground);
+  --fill-hover: var(--fill);
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+  outline: 1px solid var(--vscode-contrastActiveBorder, transparent);
+  outline-offset: -1px;
 }
 
-button:hover {
-  filter: brightness(1.06);
+/* More specific than the ring older versions of VS Code put on every field. */
+:root :focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
 }
 
-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+/* VS Code gives every input that is clicked a ring, also a checkbox. */
+:root input[type='checkbox']:focus:not(:focus-visible) {
+  outline: none;
 }
 
-button.secondary {
-  background: color-mix(in srgb, var(--vscode-button-secondaryBackground) 80%, var(--accent-soft));
-  color: var(--vscode-button-secondaryForeground);
+:root button:not(.treeObject, .folderToggle):focus-visible {
+  outline-offset: 1px;
 }
 
-button.danger {
-  background: var(--danger);
-  color: #fff;
+:root :is(.searchBox, .findBox) input:focus-visible {
+  outline: none;
 }
 
-button.small {
-  min-height: var(--control-height);
-  min-width: 72px;
-  padding: 0 var(--control-padding-inline);
-  font-size: inherit;
+:is(.searchBox, .findBox):focus-within {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
 }
 
-.actions,
-.inlineButtons {
-  display: flex;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  align-items: center;
+:root .menuItem:is(:hover, :focus-visible) {
+  background: var(--vscode-menu-selectionBackground);
+  color: var(--vscode-menu-selectionForeground, var(--vscode-menu-foreground));
+  outline: 1px solid var(--vscode-menu-selectionBorder, transparent);
+  outline-offset: -1px;
 }
 
-.controlsRow {
-  display: flex;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  align-items: flex-end;
-}
-
-.controlsRow > label {
-  min-width: 150px;
-  flex: 1 1 150px;
-}
-
-.gridSection {
+/* Layout */
+.root {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  min-height: 100vh;
+  padding: var(--space-2);
 }
 
-.gridToolbar {
+.toolbar,
+.panelHeader,
+.gridToolbar,
+.actions,
+.inlineButtons,
+.filterChips {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-  flex-wrap: wrap;
 }
 
-.hasIcon {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.toolbar,
+.panelHeader {
+  justify-content: space-between;
+}
+
+.toolbarTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .toolbarDivider {
   width: 1px;
   height: 20px;
   background: var(--panel-border);
-  margin: 0 2px;
 }
 
-.compactSelect {
-  width: auto;
-  min-width: 64px;
-  flex: 0 0 auto;
+.spacer {
+  flex: 1 1 auto;
 }
 
-.findBox {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 180px;
-  padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--vscode-input-border) 80%, transparent);
-  background: var(--vscode-input-background);
-  border-radius: 6px;
-  min-height: var(--control-height);
-}
-
-.findBox .codicon {
-  font-size: 15px;
-  color: var(--vscode-descriptionForeground);
-}
-
-.findBox input {
-  border: none;
-  background: transparent;
-  min-height: 0;
-  height: 26px;
-  padding: 0;
-  border-radius: 0;
-}
-
-.filterChips {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.filterChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 0;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  background: var(--accent-soft);
-  color: var(--vscode-foreground);
-}
-
-.filterBar {
-  display: flex;
-  align-items: flex-end;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  padding: var(--space-2);
-  border: 1px solid var(--panel-border);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--vscode-editorWidget-background) 90%, transparent);
-}
-
-.filterBar label {
-  min-width: 0;
-}
-
-.filterBar select {
-  width: auto;
-  min-width: 120px;
-}
-
-.filterBar .filterValueField {
-  flex: 1 1 200px;
-}
-
-.filterBar .filterValueField input {
-  width: 100%;
-}
-
-.filterBar .whereField {
-  flex: 1 1 260px;
-}
-
-.filterBar .whereField input {
-  width: 100%;
-  font-family: var(--vscode-editor-font-family, monospace);
-}
-
-.filterHint {
-  flex: 1 1 100%;
-  font-size: 11px;
-}
-
-.editBar {
+/* These wrap as one. */
+.pager,
+.barButtons {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.fieldStack,
+.gridSection,
+#tableControls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.fieldStack {
+  gap: var(--space-3);
+}
+
+.formGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: var(--space-3);
+}
+
+/* Level with the field beside it, below that one's label. */
+.formGrid > .checkboxField {
+  align-self: end;
+  padding-bottom: 5px;
+}
+
+.formDetails > summary {
+  padding: var(--space-1) 0;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.formDetails[open] > summary {
+  margin-bottom: var(--space-2);
+}
+
+.inlineInput {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.panel,
+.filterBar,
+.editBar,
+.resultSummary,
+.resultError,
+.warning {
   padding: var(--space-2) var(--space-3);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  background: var(--card);
 }
 
-.editBar .codicon {
-  color: var(--accent);
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
 }
 
-.explorerRoot {
-  max-width: 860px;
+.warning,
+.transactionBar {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
 }
 
-/* In the sidebar the view chrome (title, borders) comes from VS Code, so the
-   explorer content sits flush instead of in a card. */
-body[data-surface='sidebar'] .root {
-  padding: var(--space-2);
+.warning {
+  overflow-wrap: anywhere;
 }
 
-body[data-surface='sidebar'] .explorerRoot {
-  max-width: none;
+.status {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
-body[data-surface='sidebar'] .panel {
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  padding: 0;
+.status.error {
+  color: var(--vscode-errorForeground, #f14c4c);
 }
 
-body[data-surface='sidebar'] section.panel > .panelHeader h2 {
-  display: none;
+.status.success {
+  color: color-mix(in srgb, var(--success) 80%, var(--vscode-foreground));
 }
 
-body[data-surface='sidebar'] section.panel > .panelHeader .inlineButtons {
-  flex: 1 1 auto;
+.ddl {
+  margin: 0;
+  max-height: 35vh;
+  padding: var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  background: var(--vscode-editor-background);
+  font-family: var(--vscode-editor-font-family, monospace);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
-body[data-surface='sidebar'] section.panel > .panelHeader .inlineButtons button {
-  flex: 1 1 auto;
+/* Environments: local = green, staging = amber, production = red, in the
+   theme's own shades. A strip along the top of a card or tab says which. */
+[data-env='local'] {
+  --env: var(--success);
 }
 
-body[data-surface='sidebar'] .modalContent {
-  background: var(--vscode-sideBar-background, var(--vscode-editorWidget-background));
+[data-env='staging'] {
+  --env: var(--vscode-charts-yellow, #cca700);
+}
+
+[data-env='prod'] {
+  --env: var(--danger);
+}
+
+.envStrip {
+  flex: none;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--env) 85%, var(--vscode-foreground));
+  color: var(--vscode-editor-background);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  letter-spacing: 0.06em;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* The text on it is white here, or nearly. */
+body.vscode-light .envStrip {
+  background: color-mix(in srgb, var(--env) 75%, black);
+}
+
+/* Over the card's border, and in line with what is below it. */
+.treeConnection > .envStrip {
+  margin: -1px -1px 0;
+  padding: 0 13px;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+body[data-surface='panel'] .root > .envStrip {
+  position: sticky;
+  z-index: 20;
+  top: calc(-1 * var(--space-3));
+  margin: calc(-1 * var(--space-3)) calc(-1 * var(--space-3)) 0;
+  padding: 0 var(--space-3);
+}
+
+/* Sidebar */
+.treeControls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .tree {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .suggestion {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: 1px dashed color-mix(in srgb, var(--accent) 60%, transparent);
-  border-radius: 8px;
+  padding: var(--space-2);
+  border: 1px dashed var(--vscode-focusBorder);
+  border-radius: var(--radius);
 }
 
 .suggestionText {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.suggestion .inlineButtons {
-  flex-wrap: nowrap;
-}
-
-.treeConnection {
+.treeConnection,
+.treeFolder {
   position: relative;
   border: 1px solid var(--panel-border);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--vscode-editorWidget-background) 90%, transparent);
-  /* Not clipped: the per-connection kebab dropdown overflows the card, as does
-     the drag drop-indicator line, which sits in the gap between cards. */
-  overflow: visible;
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.treeFolder.dropInto {
+  border-color: var(--vscode-focusBorder);
+  background: color-mix(in srgb, var(--vscode-focusBorder) 10%, transparent);
 }
 
 /* Dimmed while it is the item being dragged. */
@@ -464,47 +552,65 @@ body[data-surface='sidebar'] .modalContent {
 
 /* Drop indicator: a line in the gap above or below the hovered card/folder,
    showing where the dragged item will land. */
-.treeConnection[data-drop-edge]::before,
-.treeFolder[data-drop-edge]::before {
+[data-drop-edge]::before {
   content: '';
   position: absolute;
   left: 0;
   right: 0;
   height: 2px;
-  border-radius: 2px;
-  background: var(--vscode-focusBorder, var(--accent));
+  background: var(--vscode-focusBorder);
   pointer-events: none;
 }
 
-.treeConnection[data-drop-edge='top']::before,
-.treeFolder[data-drop-edge='top']::before {
-  top: -7px;
+[data-drop-edge='top']::before {
+  top: -6px;
 }
 
-.treeConnection[data-drop-edge='bottom']::before,
-.treeFolder[data-drop-edge='bottom']::before {
-  bottom: -7px;
+[data-drop-edge='bottom']::before {
+  bottom: -6px;
+}
+
+/* The name has the first line to itself; what can be done comes on the second,
+   so that a narrow sidebar still shows whose card this is. The first column is
+   for the drag handle, and stays when there is none, so nothing shifts. */
+.treeConnectionHeader,
+.treeFolderHeader {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  padding: var(--space-1) var(--space-1) var(--space-1) 0;
+}
+
+.treeConnectionHeader .dragHandle {
+  grid-row: 1 / span 2;
+}
+
+.treeConnectionHeader .treeLabel {
+  grid-column: 2 / -1;
+}
+
+.treeTags,
+.folderToggle {
+  grid-column: 2;
+}
+
+.treeConnectionHeader .inlineButtons {
+  flex-wrap: nowrap;
+  gap: 0;
 }
 
 .dragHandle {
-  min-width: 0;
-  min-height: 0;
-  padding: 2px;
-  background: transparent;
-  color: var(--vscode-descriptionForeground);
+  align-self: stretch;
+  width: 12px;
+  overflow: hidden;
+  color: var(--muted);
   cursor: grab;
   opacity: 0;
-  transition: opacity 0.1s ease;
 }
 
-/* The handle stays out of sight until the card is hovered or the handle itself
-   is keyboard-focused, but always occupies its column so nothing shifts. */
-.treeConnectionHeader:hover .dragHandle,
+/* Out of sight until it can be used, but always there, so nothing shifts. */
+:is(.treeConnectionHeader, .treeFolderHeader):hover > .dragHandle,
 .dragHandle:focus-visible {
-  opacity: 0.7;
-}
-
-.dragHandle:hover {
   opacity: 1;
 }
 
@@ -512,308 +618,81 @@ body[data-surface='sidebar'] .modalContent {
   cursor: grabbing;
 }
 
-.dragHandle .codicon {
-  font-size: 16px;
-}
-
-.kebabMenu {
-  position: relative;
-  display: inline-flex;
-}
-
-.kebabDropdown {
-  position: absolute;
-  top: calc(100% + 2px);
-  /* Anchored to the trigger's right edge and capped to the viewport so it can
-     never run off-screen in the narrow sidebar. */
-  right: 0;
-  z-index: 20;
-  min-width: 150px;
-  max-width: calc(100vw - 2 * var(--space-3));
-  padding: var(--space-1);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
-  border: 1px solid var(--vscode-menu-border, var(--panel-border));
-  border-radius: 6px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-}
-
-.kebabItem {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: var(--space-2);
-  width: 100%;
-  min-width: 0;
-  min-height: 0;
-  padding: 6px 8px;
-  background: transparent;
-  color: var(--vscode-menu-foreground, var(--vscode-foreground));
-  border: none;
-  border-radius: 4px;
-  text-align: left;
-}
-
-.kebabItem span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kebabItem:hover {
-  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground));
-  color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground));
-}
-
-/* Overrides the global `button.danger` solid-red fill: a menu item reads as a
-   normal row and only turns red on hover. */
-.kebabItem.danger {
-  background: transparent;
-  color: var(--vscode-menu-foreground, var(--vscode-foreground));
-}
-
-.kebabItem.danger:hover {
-  background: color-mix(in srgb, var(--danger) 18%, transparent);
-  color: var(--danger);
-}
-
-.kebabItem .codicon {
-  font-size: 15px;
-  flex: 0 0 auto;
-}
-
-.treeConnectionHeader {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--panel-border);
-}
-
-/* Leading column for the drag handle when reordering is available. The reduced
-   left padding keeps the title from shifting far once the handle is inset. */
-.treeConnectionHeader.draggable {
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
-  padding-left: var(--space-1);
-}
-
-.treeTitle {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  overflow: hidden;
-}
-
-/* The name comes first: badge and type move to a second line rather than
-   squeeze it out of a narrow sidebar. */
-.treeConnectionHeader .treeTitle {
-  flex-wrap: wrap;
-  row-gap: 0;
-}
-
 .treeLabel,
-.treeTags {
+.folderToggle,
+.treeSchema summary {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
   min-width: 0;
-  max-width: 100%;
 }
 
-/* What does not fit wraps out of sight instead of being cut in half. */
-.treeTags {
-  flex-wrap: wrap;
-  height: 16px;
-  overflow: hidden;
-}
-
-.treeTitle .codicon {
-  font-size: 16px;
-  color: var(--vscode-descriptionForeground);
-  flex: 0 0 auto;
+:is(.treeLabel, .folderToggle, .treeSchema summary, .treeObject) .codicon {
+  flex: none;
+  color: var(--vscode-icon-foreground, var(--muted));
 }
 
 .treeName {
-  font-weight: 600;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.treeType {
-  font-size: 11px;
-  color: var(--vscode-descriptionForeground);
-  flex: 0 0 auto;
-}
-
-.statusDot .codicon {
-  font-size: 9px;
-}
-
-.statusDot.ok {
-  color: var(--vscode-testing-iconPassed, #3fb950);
-}
-
-.statusDot.err {
-  color: var(--vscode-testing-iconFailed, var(--vscode-errorForeground, #f14c4c));
-}
-
-.statusDot.off {
-  color: var(--vscode-descriptionForeground);
-  opacity: 0.6;
-}
-
-/* Environment accents: local = green, staging = amber, prod = red. Cards get
-   a colored left edge; table/query panels get a top strip via .root[data-env]. */
-:root {
-  --env-local: var(--vscode-testing-iconPassed, #3fb950);
-  --env-staging: #d0a350;
-  --env-prod: var(--danger);
-}
-
-.treeConnection[data-env='local'] {
-  border-left: 3px solid var(--env-local);
-}
-
-.treeConnection[data-env='staging'] {
-  border-left: 3px solid var(--env-staging);
-}
-
-.treeConnection[data-env='prod'] {
-  border-left: 3px solid var(--env-prod);
-}
-
-.envBadge {
-  flex: 0 0 auto;
-  font-size: 9px;
+.treeLabel .treeName,
+.folderToggle .treeName {
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  padding: 1px 7px;
-  border-radius: 999px;
-  vertical-align: middle;
 }
 
-.envBadge.env-local {
-  background: color-mix(in srgb, var(--env-local) 22%, transparent);
-  color: var(--env-local);
-}
-
-.envBadge.env-staging {
-  background: color-mix(in srgb, var(--env-staging) 22%, transparent);
-  color: var(--env-staging);
-}
-
-.envBadge.env-prod {
-  background: color-mix(in srgb, var(--env-prod) 26%, transparent);
-  color: color-mix(in srgb, var(--env-prod) 65%, var(--vscode-foreground));
-}
-
-body[data-surface='panel'] .root[data-env='local'] {
-  border-top: 3px solid var(--env-local);
-}
-
-body[data-surface='panel'] .root[data-env='staging'] {
-  border-top: 3px solid var(--env-staging);
-}
-
-body[data-surface='panel'] .root[data-env='prod'] {
-  border-top: 3px solid var(--env-prod);
-}
-
-.iconBtn {
+/* What does not fit wraps out of sight instead of being cut in half. */
+.treeTags,
+.treeCount {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 4px;
   min-width: 0;
-  min-height: 0;
-  padding: 4px 6px;
-  background: transparent;
-  color: var(--vscode-foreground);
-  opacity: 0.7;
+  height: 16px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
 }
 
-.iconBtn:hover {
-  background: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 12%, transparent));
-  opacity: 1;
+.treeCount {
+  flex: 1 9999 auto;
+  justify-content: flex-end;
 }
 
-.iconBtn.danger {
-  background: transparent;
-  color: var(--vscode-foreground);
+/* Something to stay on the line when even the first count has to go. */
+.treeCount::before {
+  content: '';
+  height: 100%;
 }
 
-.iconBtn.danger:hover {
+.treeCount span + span::before {
+  content: '· ';
+}
+
+.treeLabel .treeStatus {
+  margin-inline: auto var(--space-1);
+}
+
+.treeLabel .treeStatus.connected {
+  color: var(--success);
+}
+
+.treeLabel .treeStatus.error {
   color: var(--danger);
 }
 
-.iconBtn .codicon {
-  font-size: 15px;
+.folderToggle {
+  justify-content: flex-start;
+  height: 24px;
+  padding-right: var(--space-1);
 }
 
-.treeControls {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  margin-bottom: var(--space-2);
-}
-
-.treeControls .treeFilter {
-  flex: 1 1 auto;
-  margin-bottom: 0;
-}
-
-.treeFilter {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 0 10px;
-  border: 1px solid color-mix(in srgb, var(--vscode-input-border) 80%, transparent);
-  background: var(--vscode-input-background);
-  border-radius: 6px;
-  min-height: var(--control-height);
-  margin-bottom: var(--space-2);
-}
-
-/* Folder (collection) groups */
-.treeFolder {
-  position: relative;
-  border: 1px solid var(--panel-border);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--vscode-editorWidget-background) 55%, transparent);
-  /* Not clipped for the same reason as .treeConnection: kebab dropdown and the
-     drop-indicator line overflow the block. */
-  overflow: visible;
-}
-
-.treeFolder.dropInto {
-  border-color: var(--vscode-focusBorder, var(--accent));
-  background: color-mix(in srgb, var(--vscode-focusBorder, var(--accent)) 10%, transparent);
-}
-
-.treeFolderHeader {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  cursor: pointer;
-  user-select: none;
-}
-
-.treeFolderHeader.draggable {
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  padding-left: var(--space-1);
-}
-
-.treeFolderHeader:hover {
-  background: var(--vscode-list-hoverBackground);
-  border-radius: 8px;
-}
-
-.treeFolder:not(.collapsed) > .treeFolderHeader .treeChevron {
-  transform: rotate(90deg);
+.folderToggle:disabled {
+  opacity: 1;
 }
 
 .treeFolderBody {
@@ -823,138 +702,54 @@ body[data-surface='panel'] .root[data-env='prod'] {
   padding: 0 var(--space-2) var(--space-2);
 }
 
-.treeFilter .codicon {
-  font-size: 15px;
-  color: var(--vscode-descriptionForeground);
+.treeChevron {
+  transition: transform 0.1s ease;
 }
 
-.treeFilter input {
-  border: none;
-  background: transparent;
-  min-height: 0;
-  height: 26px;
-  padding: 0;
+:is([aria-expanded='true'], [open] > summary) > .treeChevron {
+  transform: rotate(90deg);
+}
+
+/* The table search of one connection: the card is its frame. */
+.treeConnection .searchBox {
+  margin-bottom: var(--space-1);
+  border-width: 1px 0;
   border-radius: 0;
 }
 
-/* Per-connection table search row, sitting between the card header and the
-   schema list. */
-.connSearch {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-1) var(--space-3);
-  border-bottom: 1px solid color-mix(in srgb, var(--panel-border) 60%, transparent);
-  background: color-mix(in srgb, var(--vscode-input-background) 55%, transparent);
+.treeNote {
+  padding: 0 var(--space-3) var(--space-2);
+  color: var(--muted);
 }
 
-.connSearch .codicon {
-  font-size: 13px;
-  color: var(--vscode-descriptionForeground);
-}
-
-.connSearch input {
-  border: none;
-  background: transparent;
-  min-height: 0;
-  height: 24px;
-  padding: 0;
-  border-radius: 0;
-}
-
-.treeNoMatch {
-  padding: var(--space-2) var(--space-3);
-}
-
-.treeSchema {
-  border-top: 1px solid color-mix(in srgb, var(--panel-border) 60%, transparent);
-}
-
-.treeSchema:first-of-type {
-  border-top: none;
+.treeConnection .warning {
+  margin: 0 var(--space-2) var(--space-2);
 }
 
 .treeSchema summary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 6px var(--space-3);
-  cursor: pointer;
+  height: 22px;
+  padding: 0 var(--space-2) 0 var(--space-1);
   list-style: none;
+  cursor: pointer;
   user-select: none;
-}
-
-.treeSchema summary::-webkit-details-marker {
-  display: none;
 }
 
 .treeSchema summary:hover {
   background: var(--vscode-list-hoverBackground);
 }
 
-.treeChevron {
-  font-size: 14px;
-  color: var(--vscode-descriptionForeground);
-  transition: transform 0.12s ease;
-}
-
-.treeSchema[open] > summary .treeChevron {
-  transform: rotate(90deg);
-}
-
-.treeSchema summary .codicon-symbol-namespace {
-  font-size: 15px;
-  color: var(--vscode-descriptionForeground);
-}
-
-.schemaName {
-  font-weight: 500;
-}
-
-.schemaCount {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--vscode-descriptionForeground);
-}
-
 .treeObjects {
-  display: flex;
-  flex-direction: column;
-  padding-bottom: var(--space-2);
+  padding-bottom: var(--space-1);
 }
 
 .treeObject {
   display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  width: 100%;
-  min-width: 0;
-  min-height: 0;
-  height: 26px;
-  padding: 0 var(--space-3) 0 34px;
-  text-align: left;
-  background: transparent;
-  color: var(--vscode-foreground);
-  border: none;
-  border-left: 2px solid transparent;
-  border-radius: 0;
   justify-content: flex-start;
-}
-
-.treeObject:hover {
-  background: var(--vscode-list-hoverBackground);
-}
-
-.treeObject.selected {
-  background: var(--vscode-list-activeSelectionBackground);
-  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
-  border-left-color: var(--accent);
-}
-
-.treeObject .codicon {
-  font-size: 15px;
-  color: var(--vscode-descriptionForeground);
-  flex: 0 0 auto;
+  width: 100%;
+  height: 22px;
+  padding: 0 var(--space-2) 0 26px;
+  border: none;
+  border-radius: 0;
 }
 
 .treeObject.selected .codicon {
@@ -964,196 +759,140 @@ body[data-surface='panel'] .root[data-env='prod'] {
 .objectName {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.badge {
-  border-radius: 999px;
-  min-height: 24px;
-  padding: 0 10px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  display: inline-flex;
-  align-items: center;
+/* Stays in view however long the tree is. */
+.statusLine {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  max-height: 40vh;
+  margin: auto calc(-1 * var(--space-2)) calc(-1 * var(--space-2));
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  overflow: auto;
+  border-top: 1px solid var(--panel-border);
+  background: var(--vscode-sideBar-background);
 }
 
-.badge.ok {
-  background: color-mix(in srgb, #3da781 30%, transparent);
-  color: #9ce5cc;
-}
-
-.badge.err {
-  background: color-mix(in srgb, #ab4545 30%, transparent);
-  color: #ffb7b7;
-}
-
-.spacer {
+.statusLine .status {
   flex: 1 1 auto;
+  padding: 3px 0;
 }
 
-.gridWrap {
-  height: 60vh;
-  min-height: 320px;
+.statusLine:has(.status:empty) {
+  visibility: hidden;
 }
 
+.menu {
+  position-area: block-end span-inline-start;
+  position-try-fallbacks: flip-block;
+  min-width: 150px;
+  margin: 2px 0;
+  padding: var(--space-1);
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--panel-border)));
+  border-radius: var(--radius);
+  background: var(--vscode-menu-background);
+  color: var(--vscode-menu-foreground);
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+}
+
+.menuItem {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  height: 24px;
+  padding: 0 var(--space-2);
+}
+
+.menuItem span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Table and results tabs */
 body[data-surface='panel'] .root {
-  padding: var(--space-4);
-  gap: var(--space-4);
   height: 100vh;
+  padding: var(--space-3);
   overflow: auto;
 }
 
 /* Let the grid absorb whatever vertical space the toolbars/DDL panel leave. */
-body[data-surface='panel'] .gridSection {
+.gridSection {
   flex: 1 1 auto;
   min-height: 0;
 }
 
-body[data-surface='panel'] .toolbar {
-  gap: var(--space-3);
-  padding-bottom: var(--space-2);
-}
-
-body[data-surface='panel'] .toolbarTitle {
-  gap: var(--space-2);
-}
-
-body[data-surface='panel'] .toolbar .inlineButtons {
-  gap: var(--space-3);
-}
-
-body[data-surface='panel'] .gridWrap {
+.gridWrap {
   flex: 1 1 auto;
-  height: auto;
   min-height: 160px;
 }
 
-.grid {
-  width: 100%;
-  border-collapse: collapse;
-  min-width: 420px;
-}
-
-.grid th,
-.grid td {
-  border-bottom: 1px solid color-mix(in srgb, var(--panel-border) 60%, transparent);
-  padding: var(--space-2) 10px;
-  vertical-align: top;
-}
-
-body[data-surface='panel'] .grid th,
-body[data-surface='panel'] .grid td {
-  padding: 6px 8px;
-}
-
-.grid th {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: color-mix(in srgb, var(--vscode-editor-background) 85%, #11332c 15%);
-}
-
-.headerSort {
-  background: transparent;
-  color: inherit;
-  border: none;
-  padding: 0;
-  min-height: 0;
+.filterChip {
+  --fill: var(--vscode-badge-background);
+  --fill-hover: var(--fill);
   min-width: 0;
-  text-align: left;
-  width: 100%;
-  justify-content: flex-start;
+  min-height: 22px;
+  padding: 0 var(--space-2);
+  color: var(--vscode-badge-foreground);
 }
 
-.cellInput {
-  width: 100%;
-  min-width: 80px;
-  min-height: 28px;
-  padding: 0 8px;
+.filterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
 }
 
-body[data-surface='panel'] .cellInput {
-  min-height: 24px;
-  padding: 0 6px;
+.filterBar select {
+  width: auto;
+  min-width: 120px;
 }
 
-.ddl {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 300px;
-  overflow: auto;
-  border: 1px solid var(--panel-border);
-  border-radius: 6px;
-  padding: var(--space-3);
-  background: color-mix(in srgb, var(--vscode-editor-background) 92%, transparent);
+.filterValueField {
+  flex: 1 1 200px;
 }
 
-body[data-surface='panel'] .panel .ddl {
-  max-height: 35vh;
+.whereField {
+  flex: 1 1 260px;
+}
+
+.whereField input {
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.filterHint {
+  align-self: center;
+}
+
+.editBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.editBar:not(.transactionBar) {
+  border-color: var(--vscode-focusBorder);
 }
 
 .aggregate {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   column-gap: var(--space-4);
-  padding: var(--space-2) var(--space-1) 0;
+  /* Three lines; a table can have a total for each of a hundred columns. */
+  max-height: 5.1em;
+  overflow: auto;
   font-variant-numeric: tabular-nums;
   line-height: 1.7;
-  min-height: 20px;
 }
 
-.findField {
-  min-width: 180px;
-}
-
-.muted {
-  opacity: 0.8;
-}
-
-.warning {
-  border: 1px solid color-mix(in srgb, #d0a350 40%, transparent);
-  background: color-mix(in srgb, #5a4724 35%, transparent);
-  color: #f7dca4;
-  padding: var(--space-2) var(--space-3);
-  border-radius: 6px;
-}
-
-.status {
-  min-height: 20px;
-  padding: 0 var(--space-1);
-  color: var(--vscode-descriptionForeground);
-  display: flex;
-  align-items: center;
-}
-
-.status.error {
-  color: var(--vscode-errorForeground, #f14c4c);
-}
-
-.status.success {
-  color: var(--vscode-testing-iconPassed, #3fb950);
-}
-
-/* Results panel */
-.queryRoot {
-  height: 100vh;
-}
-
-.rowLimit {
-  flex-direction: row;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.transactionBar {
-  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 16%, transparent);
-  border-color: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 45%, transparent);
-}
-
-.transactionBar .codicon {
-  color: var(--vscode-editorWarning-foreground, #cca700);
+body[data-surface='panel'] .root > .status {
+  flex: none;
+  min-height: 1.5em;
 }
 
 .queryResults {
@@ -1169,7 +908,7 @@ body[data-surface='panel'] .panel .ddl {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  flex: 0 0 auto;
+  flex: none;
 }
 
 .resultGrid {
@@ -1177,12 +916,7 @@ body[data-surface='panel'] .panel .ddl {
   height: calc((max(var(--rows, 1), 1) + 1) * 28px + 22px);
 }
 
-.queryResults.single .resultSection {
-  flex: 1 1 auto;
-  min-height: 0;
-}
-
-.queryResults.single .resultGrid {
+.queryResults.single :is(.resultSection, .resultGrid) {
   flex: 1 1 auto;
   min-height: 0;
   height: auto;
@@ -1211,7 +945,7 @@ body[data-surface='panel'] .panel .ddl {
 
 .resultMeta {
   font-size: 11px;
-  color: var(--vscode-descriptionForeground);
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1220,12 +954,7 @@ body[data-surface='panel'] .panel .ddl {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  flex: 0 0 auto;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--panel-border);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--vscode-editorWidget-background) 90%, transparent);
-  font-variant-numeric: tabular-nums;
+  flex: none;
 }
 
 .resultError {
@@ -1241,17 +970,18 @@ body[data-surface='panel'] .panel .ddl {
 
 /* Dialogs. `display` only while open, or a closed dialog would show. */
 .modalDialog {
-  width: min(600px, 92vw);
-  max-height: 90vh;
+  width: min(600px, 100% - 2 * var(--space-2));
+  max-width: none;
+  max-height: calc(100vh - 2 * var(--space-2));
   padding: 0;
   color: var(--vscode-foreground);
   background: var(--vscode-editorWidget-background);
-  border: 1px solid var(--panel-border);
-  border-radius: 10px;
+  border: 1px solid var(--vscode-widget-border, var(--panel-border));
+  border-radius: 6px;
 }
 
 .modalDialog.previewDialog {
-  width: min(820px, 92vw);
+  width: min(820px, 100% - 2 * var(--space-2));
 }
 
 .modalDialog.production {
@@ -1268,8 +998,6 @@ body[data-surface='panel'] .panel .ddl {
 
 .modalDialog::backdrop {
   background: rgba(0, 0, 0, 0.5);
-  overflow: hidden;
-  overscroll-behavior: contain;
 }
 
 .dialogBody {
@@ -1278,24 +1006,27 @@ body[data-surface='panel'] .panel .ddl {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4);
+  padding: var(--space-3);
 }
 
-.dialogBody h1 {
-  font-size: 15px;
+.dialogBody .panelHeader {
+  flex-wrap: nowrap;
 }
 
 .dialogBody p {
   margin: 0;
-  color: var(--vscode-descriptionForeground);
+  color: var(--muted);
 }
 
 .dialogBody .ddl {
-  font-family: var(--vscode-editor-font-family, monospace);
   max-height: 55vh;
 }
 
-.dialogBody .fieldStack {
+/* The fields scroll, so that the title, the buttons, and what went wrong stay
+   in view. The scrollbar gets the space beside them. */
+.dialogBody > .fieldStack {
+  margin-inline: calc(-1 * var(--space-3));
+  padding-inline: var(--space-3);
   overflow: auto;
 }
 
@@ -1305,47 +1036,4 @@ body[data-surface='panel'] .panel .ddl {
 
 .dialogBody .actions {
   justify-content: flex-end;
-}
-
-.modal {
-  position: fixed;
-  inset: 0;
-  /* Above every positioned tree element (cards/folders are position:relative
-     for drop indicators, kebab dropdowns sit at 20). */
-  z-index: 100;
-  background: rgba(0, 0, 0, 0.5);
-  display: grid;
-  place-items: center;
-}
-
-.modalContent {
-  width: min(600px, 92vw);
-  max-height: 90vh;
-  overflow: auto;
-  background: var(--vscode-editorWidget-background);
-  border: 1px solid var(--panel-border);
-  border-radius: 10px;
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-@media (max-width: 800px) {
-  .formGrid {
-    grid-template-columns: 1fr;
-  }
-
-  .controlsRow > label {
-    flex-basis: 100%;
-  }
-
-  .grid {
-    min-width: 100%;
-  }
-
-  body[data-surface='panel'] .gridWrap {
-    min-height: 160px;
-    max-height: none;
-  }
 }

@@ -7,17 +7,25 @@ import { ConsoleManager } from './console/consoleManager';
 import { DbClientManager } from './db/clientManager';
 import { EnvSuggestions } from './laravel/envSuggestions';
 import { SshHostTrust } from './ssh/hostTrust';
+import { describeConnection, matchConnections } from './state/connectionLookup';
 import { ConnectionStore } from './state/connectionStore';
 import { QueryHistoryStore } from './state/queryHistoryStore';
 import { SchemaCache } from './state/schemaCache';
+import { ConnectionMeta } from './types';
 import { ExplorerViewProvider } from './webview/explorerPanel';
 import { TablePanelManager } from './webview/tablePanelManager';
+
+/** Long enough to stop running queries on the server; VS Code waits 5 seconds. */
+const CLOSE_TIMEOUT_MS = 3000;
+
+let clients: DbClientManager | undefined;
 
 export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
   const connectionStore = new ConnectionStore(context);
   const queryHistory = new QueryHistoryStore(context);
   const hostTrust = new SshHostTrust(context.globalState);
   const clientManager = new DbClientManager(connectionStore, hostTrust);
+  clients = clientManager;
   const schemaCache = new SchemaCache(clientManager);
   const tablePanels = new TablePanelManager(context, connectionStore, clientManager);
   const consoles = new ConsoleManager(context, connectionStore, clientManager, queryHistory, schemaCache);
@@ -40,10 +48,15 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
     consoles.onDidChangeDatabase(({ connectionId, structureChanged }) => {
       void tablePanels.refreshConnection(connectionId);
       if (structureChanged) {
-        void explorer.refresh();
+        void explorer.refresh(connectionId);
       }
     }),
-    suggestions.onDidChange(() => void explorer.refresh()),
+    suggestions.onDidChange(() => void explorer.refreshSuggestions()),
+    vscode.window.onDidChangeWindowState(({ focused }) => {
+      if (focused) {
+        void explorer.checkStore();
+      }
+    }),
   );
 
   context.subscriptions.push(
@@ -83,13 +96,14 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
         }
 
         const params = new URLSearchParams(uri.query);
-        const target = params.get('connection');
-        const connections = await connectionStore.listConnections();
-        const connection = connections.find(
-          (item) => item.id === target || item.name.toLowerCase() === (target ?? '').toLowerCase(),
-        );
+        const target = params.get('connection') ?? '';
+        const matches = matchConnections(await connectionStore.listConnections(), target);
+        if (matches.length === 0) {
+          void vscode.window.showErrorMessage(`OpenVSDB: no connection matching "${target}".`);
+          return;
+        }
+        const connection = matches.length === 1 ? matches[0] : await pickConnection(matches);
         if (!connection) {
-          void vscode.window.showErrorMessage(`OpenVSDB: no connection matching "${target ?? ''}".`);
           return;
         }
 
@@ -162,6 +176,16 @@ export function activate(context: vscode.ExtensionContext): OpenVsdbApi {
   };
 }
 
-export function deactivate(): void {
-  // Resources are disposed through extension subscriptions.
+/** Everything else is disposed through extension subscriptions. */
+export async function deactivate(): Promise<void> {
+  // A server goes on with a query whose client has just gone away.
+  await Promise.race([clients?.disposeAll(), new Promise((resolve) => setTimeout(resolve, CLOSE_TIMEOUT_MS))]);
+}
+
+async function pickConnection(connections: ConnectionMeta[]): Promise<ConnectionMeta | undefined> {
+  const picked = await vscode.window.showQuickPick(
+    connections.map((connection) => ({ label: connection.name, detail: describeConnection(connection), connection })),
+    { placeHolder: 'Several connections have this name. Which one?' },
+  );
+  return picked?.connection;
 }

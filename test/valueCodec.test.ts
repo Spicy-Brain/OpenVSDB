@@ -1,5 +1,5 @@
 import { strict as assert } from 'assert';
-import { baseType, fromScalar, sameAsShown, shortestFloat, toScalar } from '../src/db/valueCodec';
+import { baseType, describeRow, fromScalar, sameAsShown, shortestFloat, toScalar } from '../src/db/valueCodec';
 import { sqlLiteral } from '../src/sql/literals';
 
 describe('value codec', () => {
@@ -7,6 +7,18 @@ describe('value codec', () => {
     assert.equal(toScalar(42n), 42);
     assert.equal(toScalar(9007199254740993n), '9007199254740993');
     assert.equal(toScalar('9007199254740993'), '9007199254740993');
+  });
+
+  it('spells infinities out, which JSON cannot hold', () => {
+    assert.equal(toScalar(Infinity), 'Infinity');
+    assert.equal(toScalar(-Infinity), '-Infinity');
+  });
+
+  it('keeps columns whose name every object already has', () => {
+    const names = ['constructor', '__proto__'];
+    const { values, binary } = describeRow(names.map((name) => ({ name })), ['a', new Uint8Array([1])]);
+    assert.deepEqual(Object.entries(values), [['constructor', 'a'], ['__proto__', '0x01']]);
+    assert.deepEqual(binary, ['__proto__']);
   });
 
   it('round-trips bytes through hex', () => {

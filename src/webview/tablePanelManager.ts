@@ -1,11 +1,20 @@
 import * as vscode from 'vscode';
 import { confirmOnProduction } from '../confirmProduction';
-import { DatabaseClient } from '../db/client';
+import { DatabaseClient, RowConflictError } from '../db/client';
 import { DbClientManager } from '../db/clientManager';
 import { promptAndExportTable } from '../export/exportService';
 import { buildUpdate } from '../sql/mutations';
 import { ConnectionStore } from '../state/connectionStore';
-import { FilterSpec, InsertRowRequest, RowData, TableInfo, TableQuery, TableRelations } from '../types';
+import {
+  FilterSpec,
+  InsertRowRequest,
+  RowData,
+  RowUpdate,
+  TableInfo,
+  TableQuery,
+  TableRelations,
+  UpdateRowsRequest,
+} from '../types';
 import { TableMutation, TablePanelEvent, TablePanelRequest } from './protocol';
 import { toUserError } from '../userError';
 import { openTextInEditor, renderWebviewHtml } from './utils';
@@ -42,27 +51,68 @@ export class TablePanelManager implements vscode.Disposable {
   ) {}
 
   async openTable(target: TablePanelTarget): Promise<void> {
-    const key = this.toPanelKey(target);
-    const existing = this.panels.get(key);
+    const view: ActiveTableState = {
+      connectionId: target.connectionId,
+      schema: target.schema,
+      table: target.objectName,
+      objectType: target.objectType,
+      page: 0,
+      pageSize: Math.max(1, Math.min(500, target.pageSize)),
+      filters: target.filters,
+    };
+    const existing = this.panels.get(panelKey(view));
 
     if (existing) {
       existing.reveal();
       await existing.show(target.filters);
       return;
     }
+    this.addPanel(view);
+  }
 
+  private addPanel(view: ActiveTableState, edits: RowUpdate[] = []): void {
+    const key = panelKey(view);
     const panel = new TablePanelInstance(
       this.context,
       this.connectionStore,
       this.clientManager,
       this,
-      target,
+      view,
+      edits,
       () => {
         this.panels.delete(key);
       },
     );
-
     this.panels.set(key, panel);
+  }
+
+  /** A tab was closed with edits in it, which no webview can prevent. */
+  async settleEdits(view: ActiveTableState, edits: RowUpdate[], problem?: string): Promise<void> {
+    const count = countChanges(edits);
+    const answer = await vscode.window.showWarningMessage(
+      `${view.schema}.${view.table} was closed with ${count} unsaved change${count === 1 ? '' : 's'}.`,
+      { modal: true, detail: problem ?? 'Reopen it to review and save them.' },
+      'Reopen',
+      'Discard',
+    );
+    // Cancel means not closing it after all, as it does for a file.
+    if (answer === 'Discard') {
+      return;
+    }
+    const opened = this.panels.get(panelKey(view));
+    if (opened) {
+      opened.reveal();
+      opened.addEdits(edits);
+    } else {
+      this.addPanel(view, edits);
+    }
+  }
+
+  /** How many edited cells the tables of a connection have that are not saved yet. */
+  unsavedChanges(connectionId: string): number {
+    return [...this.panels.values()]
+      .filter((panel) => panel.connectionId === connectionId)
+      .reduce((total, panel) => total + panel.unsavedChanges, 0);
   }
 
   async refreshAll(): Promise<void> {
@@ -76,14 +126,15 @@ export class TablePanelManager implements vscode.Disposable {
     }
   }
 
-  async refreshConnection(connectionId: string): Promise<void> {
+  async refreshConnection(connectionId: string, except?: TablePanelInstance): Promise<void> {
     await Promise.all(
       [...this.panels.values()]
-        .filter((panel) => panel.connectionId === connectionId)
+        .filter((panel) => panel.connectionId === connectionId && panel !== except)
         .map((panel) => panel.refreshInBackground()),
     );
   }
 
+  /** Close the tables of a removed connection. Edits in them have nowhere to go. */
   closeConnectionPanels(connectionId: string): void {
     for (const panel of [...this.panels.values()]) {
       if (panel.connectionId === connectionId) {
@@ -98,19 +149,29 @@ export class TablePanelManager implements vscode.Disposable {
     }
     this.panels.clear();
   }
+}
 
-  private toPanelKey(target: TablePanelTarget): string {
-    return JSON.stringify([target.connectionId, target.schema, target.objectType, target.objectName]);
-  }
+function panelKey({ connectionId, schema, objectType, table }: ActiveTableState): string {
+  return JSON.stringify([connectionId, schema, objectType, table]);
+}
+
+function countChanges(edits: RowUpdate[]): number {
+  return edits.reduce((total, { changes }) => total + Object.keys(changes).length, 0);
 }
 
 class TablePanelInstance implements vscode.Disposable {
   private readonly panel: vscode.WebviewPanel;
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
-  private activeTable: ActiveTableState;
-  /** Bumped by every load, so a slow answer cannot replace a newer one. */
-  private version = 0;
+  private name: string;
+  /** The load in progress. Aborting it stops its queries and makes its answers late. */
+  private loading = new AbortController();
+  /** What the user asked to see, until its rows are there. Nothing else may load meanwhile. */
+  private requested: { view: ActiveTableState; settled: Promise<void> } | undefined;
+  /** A refresh that has not started loading yet. */
+  private nextRefresh: Promise<void> | undefined;
+  /** Edits on their way to the database. */
+  private saving: Promise<void> | undefined;
   /** Row count of the last filters counted; dropped when rows may have changed. */
   private count: { filters: string; total: number | undefined } | undefined;
 
@@ -119,22 +180,16 @@ class TablePanelInstance implements vscode.Disposable {
     private readonly connectionStore: ConnectionStore,
     private readonly clientManager: DbClientManager,
     private readonly tablePanels: TablePanelManager,
-    target: TablePanelTarget,
+    /** What is shown. */
+    private activeTable: ActiveTableState,
+    /** What the page has staged. It keeps no copy that survives being moved or closed. */
+    private edits: RowUpdate[],
     private readonly onDispose: () => void,
   ) {
-    this.activeTable = {
-      connectionId: target.connectionId,
-      schema: target.schema,
-      table: target.objectName,
-      objectType: target.objectType,
-      page: 0,
-      pageSize: Math.max(1, Math.min(500, target.pageSize)),
-      filters: target.filters,
-    };
-
+    this.name = this.tableName;
     this.panel = vscode.window.createWebviewPanel(
       'dbExplorer.tablePanel',
-      this.buildTitle(),
+      this.name,
       {
         preserveFocus: false,
         viewColumn: vscode.ViewColumn.Active,
@@ -156,16 +211,16 @@ class TablePanelInstance implements vscode.Disposable {
       this.panel.webview.onDidReceiveMessage(async (message: TablePanelRequest) => {
         await this.handleMessage(message);
       }),
-      this.panel.onDidDispose(() => {
-        this.disposed = true;
-        vscode.Disposable.from(...this.disposables).dispose();
-        this.onDispose();
-      }),
+      this.panel.onDidDispose(() => void this.closed()),
     );
   }
 
   get connectionId(): string {
     return this.activeTable.connectionId;
+  }
+
+  get unsavedChanges(): number {
+    return countChanges(this.edits);
   }
 
   reveal(): void {
@@ -174,12 +229,10 @@ class TablePanelInstance implements vscode.Disposable {
 
   /** Reload the table, narrowed to `filters` when given. */
   async show(filters?: FilterSpec[]): Promise<void> {
-    const next = filters
-      ? { ...this.activeTable, page: 0, filters, where: undefined, sort: undefined }
-      : this.activeTable;
+    const view = this.latestView;
     try {
       this.count = undefined;
-      await this.load(next);
+      await this.open(filters ? { ...view, page: 0, filters, where: undefined, sort: undefined } : view);
     } catch (error) {
       this.postError(error);
     }
@@ -188,16 +241,39 @@ class TablePanelInstance implements vscode.Disposable {
   /** Something else changed the data; do not disturb what is being typed. */
   async refreshInBackground(): Promise<void> {
     try {
-      this.count = undefined;
-      await this.load(this.activeTable, { background: true });
+      await this.refresh();
     } catch {
       // The panel keeps its rows; the next explicit refresh reports the problem.
     }
   }
 
+  /** Take over edits from a tab of the same table that was closed. */
+  addEdits(edits: RowUpdate[]): void {
+    this.edits = [...this.edits, ...edits];
+    this.postEvent({ kind: 'stagedEdits', edits: this.edits });
+    this.showTitle();
+  }
+
+  /** Close without asking about edits. */
   dispose(): void {
     if (!this.disposed) {
+      this.edits = [];
       this.panel.dispose();
+    }
+  }
+
+  private async closed(): Promise<void> {
+    this.disposed = true;
+    this.loading.abort();
+    vscode.Disposable.from(...this.disposables).dispose();
+    this.onDispose();
+    // Closing right after submitting: the answer decides what is left to save.
+    const problem = await this.saving?.then(
+      () => undefined,
+      (error) => toUserError(error).message,
+    );
+    if (this.edits.length > 0) {
+      await this.tablePanels.settleEdits(this.activeTable, this.edits, problem);
     }
   }
 
@@ -212,7 +288,7 @@ class TablePanelInstance implements vscode.Disposable {
     return renderWebviewHtml(this.context, this.panel.webview, {
       scriptFile: 'dist/tablePanel.js',
       styleFiles: ['media/main.css', 'dist/tablePanel.css'],
-      title: this.buildTitle(),
+      title: this.tableName,
       surface: 'panel',
     });
   }
@@ -229,14 +305,20 @@ class TablePanelInstance implements vscode.Disposable {
     const { requestId } = message;
     switch (message.kind) {
       case 'ready':
+        // Also sent by a page that starts anew, as it does when its tab moves to another window.
+        await this.saving?.catch(() => undefined);
+        if (this.edits.length > 0) {
+          this.postEvent({ kind: 'stagedEdits', edits: this.edits });
+        }
+        await this.reload(requestId);
+        return;
+
       case 'refreshTable':
-        this.count = undefined;
-        await this.load(this.activeTable, { requestId });
-        await this.updateTitle();
+        await this.reload(requestId);
         return;
 
       case 'queryTableRows':
-        await this.load(
+        await this.open(
           {
             ...this.activeTable,
             page: Math.max(0, message.page),
@@ -245,8 +327,13 @@ class TablePanelInstance implements vscode.Disposable {
             filters: message.filters,
             where: message.where,
           },
-          { requestId },
+          requestId,
         );
+        return;
+
+      case 'stagedEdits':
+        this.edits = message.edits;
+        this.showTitle();
         return;
 
       case 'insertRow':
@@ -276,8 +363,12 @@ class TablePanelInstance implements vscode.Disposable {
 
       case 'updateRows': {
         // Already confirmed: the panel shows the statements before it sends this.
-        const client = await this.client();
-        await client.updateRows(message.payload);
+        this.saving = this.save(message.payload);
+        try {
+          await this.saving;
+        } finally {
+          this.saving = undefined;
+        }
         await this.mutationDone('update', 'Changes applied.', requestId);
         return;
       }
@@ -331,6 +422,14 @@ class TablePanelInstance implements vscode.Disposable {
     }
   }
 
+  private async save(payload: UpdateRowsRequest): Promise<void> {
+    const client = await this.client();
+    await client.updateRows(payload);
+    // The page takes no edits while it waits for this, so these were all.
+    this.edits = [];
+    this.showTitle();
+  }
+
   private client(): Promise<DatabaseClient> {
     return this.clientManager.getClient(this.activeTable.connectionId);
   }
@@ -361,6 +460,11 @@ class TablePanelInstance implements vscode.Disposable {
             details: warning ? [warning] : [],
           })
         : (await vscode.window.showWarningMessage(`${question}?`, { modal: true, detail: warning }, button)) === button;
+      // After a dialog VS Code gives the focus back to the tab, but not to the page in it. The
+      // production question also ends by a click elsewhere, and the focus belongs there then.
+      if (!production) {
+        this.reveal();
+      }
       if (!confirmed) {
         this.postEvent({ kind: 'operationCancelled' }, requestId);
         return;
@@ -372,68 +476,122 @@ class TablePanelInstance implements vscode.Disposable {
 
   private async mutationDone(mutation: TableMutation, message: string, requestId?: string): Promise<void> {
     this.postEvent({ kind: 'mutationApplied', mutation, message }, requestId);
-    this.count = undefined;
-    await this.load(this.activeTable, { requestId });
+    // Foreign keys and triggers can change other tables along with this one.
+    void this.tablePanels.refreshConnection(this.connectionId, this);
+    await this.refresh();
   }
 
   /** A row's values without what the database assigns itself. */
   private async copyOf(client: DatabaseClient, row: RowData): Promise<InsertRowRequest> {
     const info = await this.tableInfo(client);
-    const values: InsertRowRequest['values'] = {};
-    for (const column of info.columns) {
-      if (column.isPrimaryKey || column.isAutoIncrement || column.isGenerated) {
-        continue;
-      }
+    const key = info.columns.filter((column) => column.isPrimaryKey);
+    const numbered =
+      key.some((column) => column.isAutoIncrement) ||
+      // SQLite numbers these too, whether or not they say AUTOINCREMENT.
+      (client.dialect === 'sqlite' && key.length === 1 && key[0].dataType.toUpperCase() === 'INTEGER');
+
+    const values = info.columns.flatMap((column) => {
       const value = row.values[column.name] ?? null;
+      if (column.isAutoIncrement || column.isGenerated) {
+        return [];
+      }
+      if (column.isPrimaryKey) {
+        // Another key column that is numbered makes the copy unique already.
+        return numbered && key.length > 1 ? [[column.name, value]] : [];
+      }
       if (!column.isEditable && value !== null) {
         throw new Error(`This row cannot be duplicated: "${column.name}" (${column.dataType}) cannot be copied.`);
       }
-      values[column.name] = value;
+      return [[column.name, value]];
+    });
+    return { schema: info.schema, table: info.name, values: Object.fromEntries(values), binary: row.binary };
+  }
+
+  // --- loading -------------------------------------------------------------
+
+  /** What the user last asked to see, whether or not it is on screen yet. */
+  private get latestView(): ActiveTableState {
+    return this.requested?.view ?? this.activeTable;
+  }
+
+  /** Show what the user asked for, instead of anything still loading. */
+  private async open(view: ActiveTableState, requestId?: string): Promise<void> {
+    const rows = this.load(view, { requestId });
+    const requested = { view, settled: rows.catch(() => undefined) };
+    this.requested = requested;
+    try {
+      await rows;
+    } finally {
+      if (this.requested === requested) {
+        this.requested = undefined;
+      }
     }
-    return { schema: info.schema, table: info.name, values, binary: row.binary };
+  }
+
+  private async reload(requestId: string): Promise<void> {
+    this.count = undefined;
+    await Promise.all([this.open(this.latestView, requestId), this.updateName()]);
+  }
+
+  /** Load what is shown again, after anything the user is waiting for. */
+  private refresh(): Promise<void> {
+    this.nextRefresh ??= (async () => {
+      do {
+        await this.requested?.settled;
+      } while (this.requested);
+      this.nextRefresh = undefined;
+      this.count = undefined;
+      await this.load(this.activeTable, { background: true });
+    })();
+    return this.nextRefresh;
+  }
+
+  /** Stop the load in progress; the signal is for the one that takes its place. */
+  private startLoading(): AbortSignal {
+    this.loading.abort();
+    this.loading = new AbortController();
+    return this.loading.signal;
   }
 
   /**
-   * Show `target`. It only becomes the active view once its rows have arrived,
-   * so a filter the database rejects leaves the panel where it was.
+   * Resolves once the rows of `view` are on screen. Only then it becomes the
+   * active view, so a filter the database rejects leaves the panel where it was.
    */
   private async load(
-    target: ActiveTableState,
-    { requestId, background = false }: { requestId?: string; background?: boolean } = {},
+    view: ActiveTableState,
+    { requestId, background = false }: { requestId?: string; background?: boolean },
+    signal = this.startLoading(),
   ): Promise<void> {
     if (this.disposed) {
       return;
     }
-    this.version += 1;
-    const { version } = this;
     try {
       const client = await this.client();
       const [result, relations, connection] = await Promise.all([
-        client.queryTableRows(target, target.objectType),
-        this.relationsOf(client, target),
-        this.connectionStore.getConnection(target.connectionId),
+        client.queryTableRows(view, view.objectType, signal),
+        this.relationsOf(client, view),
+        this.connectionStore.getConnection(view.connectionId),
       ]);
-      if (version !== this.version) {
+      if (signal.aborted) {
         return;
       }
 
-      const filters = JSON.stringify([target.filters, target.where]);
-      const seen = result.page * result.pageSize + result.rows.length;
       if (result.rows.length === 0 && result.page > 0) {
         // Rows were deleted and this page no longer exists: go to the last one.
-        const total = (await client.countTableRows(target, target.objectType)) ?? 0;
-        if (version === this.version) {
+        const total = (await client.countTableRows(view, view.objectType, signal)) ?? 0;
+        if (!signal.aborted) {
           const page = Math.min(result.page - 1, Math.max(0, Math.ceil(total / result.pageSize) - 1));
-          await this.load({ ...target, page }, { requestId, background });
+          await this.load({ ...view, page }, { requestId, background }, signal);
         }
         return;
       }
+      const filters = JSON.stringify([view.filters, view.where]);
       if (result.rows.length < result.pageSize) {
-        this.count = { filters, total: seen };
+        this.count = { filters, total: result.page * result.pageSize + result.rows.length };
       }
 
       this.activeTable = {
-        ...target,
+        ...view,
         schema: result.info.schema,
         table: result.info.name,
         objectType: result.info.objectType,
@@ -444,7 +602,7 @@ class TablePanelInstance implements vscode.Disposable {
       this.postEvent(
         {
           kind: 'tableData',
-          connectionId: target.connectionId,
+          connectionId: view.connectionId,
           environment: connection?.environment,
           info: result.info,
           relations,
@@ -452,42 +610,55 @@ class TablePanelInstance implements vscode.Disposable {
           page: result.page,
           pageSize: result.pageSize,
           totalCount: known?.total,
-          sort: target.sort,
-          filters: target.filters,
-          where: target.where,
+          sort: view.sort,
+          filters: view.filters,
+          where: view.where,
           background,
         },
         requestId,
       );
-
-      // Counting a big table can take far longer than reading a page of it.
-      if (!known) {
-        const total = await client.countTableRows(target, target.objectType).catch(() => undefined);
-        if (version === this.version) {
-          this.count = { filters, total };
-          this.postEvent({ kind: 'tableCount', totalCount: total });
-        }
+      if (known?.total === undefined) {
+        void this.showCount(client, view, filters, known, signal);
       }
     } catch (error) {
-      if (version === this.version) {
+      if (!signal.aborted) {
         throw error;
       }
     }
   }
 
-  private async relationsOf(client: DatabaseClient, target: ActiveTableState): Promise<TableRelations> {
-    if (target.objectType === 'view') {
+  /** Counting a big table can take far longer than reading a page of it. */
+  private async showCount(
+    client: DatabaseClient,
+    view: ActiveTableState,
+    filters: string,
+    /** Set if counting these rows took too long before. */
+    known: { total: number | undefined } | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const total = known
+      ? known.total
+      : await client.countTableRows(view, view.objectType, signal).catch(() => undefined);
+    if (!signal.aborted) {
+      this.count = { filters, total };
+      this.postEvent({ kind: 'tableCount', totalCount: total });
+    }
+  }
+
+  private async relationsOf(client: DatabaseClient, view: ActiveTableState): Promise<TableRelations> {
+    if (view.objectType === 'view') {
       return { references: [], referencedBy: [] };
     }
     // Navigation is an extra; the rows must show without it.
     return client
-      .getRelations(target.schema, target.table)
+      .getRelations(view.schema, view.table)
       .catch((): TableRelations => ({ references: [], referencedBy: [] }));
   }
 
   private postError(error: unknown, requestId?: string): void {
     const { message, details } = toUserError(error);
-    this.postEvent({ kind: 'error', message, details }, requestId);
+    const refused = error instanceof RowConflictError ? error.key : undefined;
+    this.postEvent({ kind: 'error', message, details, refused }, requestId);
   }
 
   private postEvent(event: TablePanelEvent, requestId?: string): void {
@@ -496,14 +667,20 @@ class TablePanelInstance implements vscode.Disposable {
     }
   }
 
-  private async updateTitle(): Promise<void> {
+  private async updateName(): Promise<void> {
     const connection = await this.connectionStore.getConnection(this.activeTable.connectionId);
-    this.panel.title = connection
-      ? `${connection.name}: ${this.activeTable.schema}.${this.activeTable.table}`
-      : this.buildTitle();
+    this.name = connection ? `${connection.name}: ${this.tableName}` : this.tableName;
+    this.showTitle();
   }
 
-  private buildTitle(): string {
+  private showTitle(): void {
+    if (!this.disposed) {
+      // VS Code marks unsaved files with a dot, but offers webviews no such mark.
+      this.panel.title = this.edits.length > 0 ? `● ${this.name}` : this.name;
+    }
+  }
+
+  private get tableName(): string {
     return `${this.activeTable.schema}.${this.activeTable.table}`;
   }
 }

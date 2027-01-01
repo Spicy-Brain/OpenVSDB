@@ -2,7 +2,7 @@
   "name": "openvsdb",
   "displayName": "OpenVSDB - MySQL & SQLite Client",
   "description": "Browse, edit and query MySQL and SQLite in VS Code. Review the SQL before it saves, keep production read-only, and open Laravel databases from .env.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "Snitzle",
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -47,6 +47,9 @@
     "onLanguage:sql"
   ],
   "main": "./dist/extension.js",
+  "vsce": {
+    "dependencies": false
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -69,75 +72,90 @@
     "commands": [
       {
         "command": "dbExplorer.open",
-        "title": "OpenVSDB: Focus",
+        "title": "Focus on Database Explorer",
+        "category": "OpenVSDB",
         "icon": "$(window)"
       },
       {
         "command": "dbExplorer.addConnection",
-        "title": "OpenVSDB: Add Connection",
+        "title": "Add Connection",
+        "category": "OpenVSDB",
         "icon": "$(add)"
       },
       {
         "command": "dbExplorer.addLaravelConnection",
-        "title": "OpenVSDB: Add Connection from Laravel .env"
+        "title": "Add Connection from Laravel .env",
+        "category": "OpenVSDB"
       },
       {
         "command": "dbExplorer.refresh",
-        "title": "OpenVSDB: Refresh",
+        "title": "Refresh",
+        "category": "OpenVSDB",
         "icon": "$(refresh)"
       },
       {
         "command": "dbExplorer.newQuery",
-        "title": "OpenVSDB: New Query",
+        "title": "New Query",
+        "category": "OpenVSDB",
         "icon": "$(new-file)"
       },
       {
         "command": "dbExplorer.runSqlDocument",
-        "title": "OpenVSDB: Run SQL File or Selection",
+        "title": "Run SQL File or Selection",
+        "category": "OpenVSDB",
         "icon": "$(run-all)"
       },
       {
         "command": "dbExplorer.runSqlStatement",
-        "title": "OpenVSDB: Run SQL Statement at Cursor",
+        "title": "Run SQL Statement at Cursor",
+        "category": "OpenVSDB",
         "icon": "$(play)"
       },
       {
         "command": "dbExplorer.explainSqlStatement",
-        "title": "OpenVSDB: Explain SQL Statement at Cursor",
+        "title": "Explain SQL Statement at Cursor",
+        "category": "OpenVSDB",
         "icon": "$(pulse)"
       },
       {
         "command": "dbExplorer.cancelQuery",
-        "title": "OpenVSDB: Cancel Running Query",
+        "title": "Cancel Running Query",
+        "category": "OpenVSDB",
         "icon": "$(debug-stop)"
       },
       {
         "command": "dbExplorer.commitTransaction",
-        "title": "OpenVSDB: Commit Transaction",
+        "title": "Commit Transaction",
+        "category": "OpenVSDB",
         "icon": "$(check)"
       },
       {
         "command": "dbExplorer.rollbackTransaction",
-        "title": "OpenVSDB: Roll Back Transaction",
+        "title": "Roll Back Transaction",
+        "category": "OpenVSDB",
         "icon": "$(discard)"
       },
       {
         "command": "dbExplorer.bindSqlDocument",
-        "title": "OpenVSDB: Select Connection for SQL File",
+        "title": "Select Connection for SQL File",
+        "category": "OpenVSDB",
         "icon": "$(database)"
       },
       {
         "command": "dbExplorer.queryHistory",
-        "title": "OpenVSDB: Show Query History",
+        "title": "Show Query History",
+        "category": "OpenVSDB",
         "icon": "$(history)"
       },
       {
         "command": "dbExplorer.clearQueryHistory",
-        "title": "OpenVSDB: Clear Query History"
+        "title": "Clear Query History",
+        "category": "OpenVSDB"
       },
       {
         "command": "dbExplorer.forgetSshHostKey",
-        "title": "OpenVSDB: Forget SSH Host Key"
+        "title": "Forget SSH Host Key",
+        "category": "OpenVSDB"
       }
     ],
     "keybindings": [
@@ -308,25 +326,26 @@
     "watch:types": "tsc --noEmit --watch",
     "dev": "node esbuild.js --serve",
     "vscode:prepublish": "npm run check-types && node esbuild.js --production",
-    "test": "mocha --require tsx/cjs \"test/**/*.test.ts\"",
+    "test": "mocha --parallel --require tsx/cjs \"test/**/*.test.ts\"",
+    "check-package": "node test/checkPackage.js",
     "test:watch": "mocha --require tsx/cjs --watch --watch-files src,test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "mysql2": "^3.27.0",
-    "ssh2": "^1.17.0"
-  },
-  "devDependencies": {
     "@atlaskit/pragmatic-drag-and-drop": "^2.0.1",
     "@atlaskit/pragmatic-drag-and-drop-hitbox": "^2.0.0",
+    "@vscode/codicons": "^0.0.45",
+    "mysql2": "^3.27.0",
+    "ssh2": "^1.17.0",
+    "tabulator-tables": "6.5.1"
+  },
+  "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.14.1",
     "@types/ssh2": "^1.15.5",
     "@types/vscode": "^1.99.1",
-    "@vscode/codicons": "^0.0.45",
-    "esbuild": "^0.21.5",
+    "esbuild": "^0.28.2",
     "mocha": "^11.1.0",
-    "npm-run-all": "^4.1.5",
-    "tabulator-tables": "^6.3.0",
+    "npm-run-all2": "^8.0.4",
     "tsx": "^4.22.4",
     "typescript": "^5.8.2"
   }

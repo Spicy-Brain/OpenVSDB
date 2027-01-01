@@ -8,14 +8,21 @@ export function sanitizeFileName(name: string): string {
   );
 }
 
+/** Names that differ in case only are one file on macOS and Windows. */
+function fileKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+/** Which of `names` would replace one of the files that exist already. */
+export function namesInUse(names: string[], existing: string[]): string[] {
+  const taken = new Set(existing.map(fileKey));
+  return names.filter((name) => taken.has(fileKey(name)));
+}
+
 /** One file name per name, none of which would overwrite another. */
 export function uniqueFileNames(names: string[]): string[] {
   const taken = new Set<string>();
-  // Names that differ in case only are one file on macOS and Windows.
-  const claim = (name: string) => {
-    const key = name.normalize('NFC').toLowerCase();
-    return !taken.has(key) && Boolean(taken.add(key));
-  };
+  const claim = (name: string) => !taken.has(fileKey(name)) && Boolean(taken.add(fileKey(name)));
   return names.map((name) => {
     const base = sanitizeFileName(name);
     let unique = base;

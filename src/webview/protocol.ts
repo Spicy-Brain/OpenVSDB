@@ -8,6 +8,8 @@ import {
   InsertRowRequest,
   FilterSpec,
   RowData,
+  RowKey,
+  RowUpdate,
   Scalar,
   SortSpec,
   TableInfo,
@@ -91,6 +93,8 @@ export type TablePanelRequest =
       filters?: FilterSpec[];
       where?: string;
     } & RequestBase)
+  /** Every edit not saved yet, whenever they change; the page can go away at any moment. */
+  | ({ kind: 'stagedEdits'; edits: RowUpdate[] } & RequestBase)
   | ({ kind: 'insertRow'; payload: InsertRowRequest } & RequestBase)
   | ({ kind: 'duplicateRow'; row: RowData } & RequestBase)
   /** Ask for the SQL that `updateRows` would run with the same payload. */
@@ -123,6 +127,8 @@ export type TablePanelEvent =
       /** Nobody asked for this in the panel, so it must not disturb typing. */
       background: boolean;
     } & EventBase)
+  /** Edits staged before the page was reloaded or its tab reopened. */
+  | ({ kind: 'stagedEdits'; edits: RowUpdate[] } & EventBase)
   /** Without `totalCount`, counting took too long. */
   | ({ kind: 'tableCount'; totalCount?: number } & EventBase)
   | ({
@@ -138,7 +144,13 @@ export type TablePanelEvent =
   /** The user declined a confirmation. */
   | ({ kind: 'operationCancelled' } & EventBase)
   | ({ kind: 'info'; message: string } & EventBase)
-  | ({ kind: 'error'; message: string; details?: string } & EventBase);
+  | ({
+      kind: 'error';
+      message: string;
+      details?: string;
+      /** The row whose edits were refused, when that is the reason. */
+      refused?: RowKey;
+    } & EventBase);
 
 /** One column of an editable query result; null in its place = read-only. */
 export interface QueryEditableColumn {
@@ -153,6 +165,8 @@ export interface QueryResultView {
   statementIndex: number;
   sql: string;
   columns: string[];
+  /** Per column, whether it holds numbers. */
+  numeric: boolean[];
   rows: Scalar[][];
   rowCount: number;
   truncated: boolean;
@@ -182,6 +196,8 @@ export type QueryPanelRequest =
   | ({ kind: 'rollback' } & RequestBase)
   | ({ kind: 'setRowLimit'; rowLimit: number } & RequestBase)
   | ({ kind: 'showSource' } & RequestBase)
+  /** How many edits wait for review, so that nothing replaces them unasked. */
+  | ({ kind: 'stagedEdits'; count: number } & RequestBase)
   | ({ kind: 'previewEdits'; runId: number; resultIndex: number; edits: QueryRowEdit[] } & RequestBase)
   | ({ kind: 'applyEdits'; runId: number; resultIndex: number; edits: QueryRowEdit[] } & RequestBase)
   | ({ kind: 'exportResult'; runId: number; resultIndex: number } & RequestBase);

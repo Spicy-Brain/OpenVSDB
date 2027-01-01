@@ -20,11 +20,7 @@ export function guardStatements(
   if (connection.readOnly) {
     const refused = statements.find((statement) => !allowedOnReadOnly(statement.sql, dialect));
     if (refused) {
-      const { verb } = classifyStatement(refused.sql, dialect);
-      return {
-        action: 'block',
-        message: `"${connection.name}" is read-only, so ${verb} was not run. Turn read-only off in the connection's settings to allow changes.`,
-      };
+      return { action: 'block', message: refusal(connection.name, classifyStatement(refused.sql, dialect).verb) };
     }
     return { action: 'run' };
   }
@@ -40,7 +36,10 @@ export function guardStatements(
     return { action: 'run' };
   }
 
-  const shown = changes.slice(0, 8).map(({ statement, info }) => {
+  // Not all of them may fit, so what does the most harm goes first.
+  const harmful = ({ info }: (typeof changes)[number]) => info.unfiltered || /^(?:DROP|TRUNCATE)\b/.test(info.verb);
+  const ordered = [...changes.filter(harmful), ...changes.filter((change) => !harmful(change))];
+  const shown = ordered.slice(0, 8).map(({ statement, info }) => {
     const text = statement.sql.replace(/\s+/g, ' ');
     return `${info.unfiltered ? '⚠ No WHERE: ' : ''}${text.length > 120 ? `${text.slice(0, 120)}…` : text}`;
   });
@@ -52,4 +51,14 @@ export function guardStatements(
     message: `Run ${changes.length} change${changes.length === 1 ? '' : 's'} on PRODUCTION "${connection.name}"?`,
     details: shown,
   };
+}
+
+function refusal(name: string, verb: string): string {
+  if (['SELECT', 'WITH', 'TABLE', 'VALUES', 'SHOW', 'EXPLAIN', 'DESCRIBE', 'DESC'].includes(verb)) {
+    return (
+      `"${name}" is read-only, and this ${verb} was not run because it may do more than read: ` +
+      'lock rows, write a file, or call a function that acts on the server, such as SLEEP.'
+    );
+  }
+  return `"${name}" is read-only, so ${verb} was not run. Turn read-only off in the connection's settings to allow changes.`;
 }

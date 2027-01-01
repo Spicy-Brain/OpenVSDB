@@ -1,4 +1,4 @@
-import { createWriteStream } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as vscode from 'vscode';
 
@@ -23,24 +23,21 @@ export async function writeFile<T>(
     return result;
   }
 
-  const partial = `${uri.fsPath}.partial`;
-  const stream = createWriteStream(partial, 'utf8');
-  let failure: Error | undefined;
-  stream.on('error', (error) => {
-    failure = error;
-  });
+  // A link stays a link, and a private file stays private.
+  const target = await fs.realpath(uri.fsPath).catch(() => uri.fsPath);
+  const mode = (await fs.stat(target).catch(() => undefined))?.mode;
+  const partial = `${target}.${randomUUID().slice(0, 8)}.partial`;
+  const file = await fs.open(partial, 'wx', mode);
+  if (mode !== undefined) {
+    // Creating it applied the umask. Not every file system knows modes.
+    await file.chmod(mode).catch(() => undefined);
+  }
 
   let buffer = '';
-  const flush = (): Promise<void> => {
+  const flush = async () => {
     const text = buffer;
     buffer = '';
-    return new Promise((resolve, reject) => {
-      if (failure) {
-        reject(failure);
-        return;
-      }
-      stream.write(text, (error) => (error ? reject(error) : resolve()));
-    });
+    await file.appendFile(text);
   };
 
   try {
@@ -51,14 +48,11 @@ export async function writeFile<T>(
       }
     });
     await flush();
-    await new Promise<void>((resolve, reject) => {
-      stream.once('error', reject);
-      stream.end(resolve);
-    });
-    await fs.rename(partial, uri.fsPath);
+    await file.close();
+    await fs.rename(partial, target);
     return result;
   } catch (error) {
-    stream.destroy();
+    await file.close().catch(() => undefined);
     await fs.rm(partial, { force: true });
     throw error;
   }

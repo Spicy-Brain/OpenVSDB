@@ -1,18 +1,26 @@
-import { TabulatorFull as Tabulator } from 'tabulator-tables';
 import '@vscode/codicons/dist/codicon.css';
 import 'tabulator-tables/dist/css/tabulator.min.css';
 import './tabulator-vscode.css';
+import { addGridKeys, closeMenu } from './gridKeyboard.js';
+import { COLUMN_DEFAULTS, GRID_OPTIONS, redrawOnResize, Tabulator } from './gridLayout.js';
+import { replaceRows } from './gridRows.js';
+import { totalsOf } from './numbers';
 import { createPreviewDialog } from './previewDialog.js';
 import {
   applyEnvironment,
   cellEditor,
   connectToHost,
   copyText,
+  createFocusKeeper,
   createStatusBar,
   createValueViewer,
   displayText,
   escapeHtml,
+  finishEditing,
+  keepPastedLines,
+  keepTabInside,
   renderValue,
+  whenReleased,
 } from './shared.js';
 import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from './valueParsing';
 
@@ -22,6 +30,8 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     active: null,
     /** View settings last asked for; ahead of `active` while loading. */
     requested: null,
+    /** Request id of the view being loaded. Rows for an older request are out of date. */
+    loading: null,
     /**
      * Staged edits by row id. They belong to rows, not to grid positions, so
      * they survive paging, sorting, and refreshing.
@@ -29,13 +39,17 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     edits: new Map(),
     undo: [],
     redo: [],
-    /** An edit is being typed; background updates wait until it is done. */
+    /** An edit is being typed; new rows wait until it is done. */
     editingCell: false,
     deferred: null,
-    /** Updates sent to the host and not answered yet. */
-    submitting: false,
-    /** Row ids sent for deletion. */
-    deleting: new Set(),
+    /** Request id of the edits being reviewed or saved. Until then no others can be made. */
+    submitting: null,
+    /** The deletion the host is busy with: its request id and the ids of the rows. */
+    deleting: null,
+    /** Request id of the new row being inserted. */
+    inserting: null,
+    /** Id of the row that kept the edits from being saved. */
+    refused: null,
     ddl: { title: '', text: '' },
     grid: null,
     /** Tabulator builds asynchronously and cannot be talked to before that. */
@@ -48,15 +62,16 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   const app = document.getElementById('app');
   app.innerHTML = `
     <div class="root" id="panelRoot">
+      <div id="envStrip" class="envStrip" hidden></div>
       <div class="toolbar">
         <div class="toolbarTitle">
-          <h1><span id="tableTitle">Loading table…</span> <span id="envBadge" class="envBadge" hidden></span></h1>
-          <div id="tableMeta" class="muted">Waiting for database rows.</div>
+          <h1 id="tableTitle"></h1>
+          <div id="tableMeta" class="muted">Loading…</div>
         </div>
         <div class="inlineButtons">
           <button id="btnRefreshTable" class="iconBtn" title="Refresh" aria-label="Refresh"><i class="codicon codicon-refresh" aria-hidden="true"></i></button>
-          <button id="btnExportTable" class="secondary hasIcon" disabled><i class="codicon codicon-desktop-download" aria-hidden="true"></i>Export</button>
-          <button id="btnViewDdl" class="secondary hasIcon" disabled><i class="codicon codicon-code" aria-hidden="true"></i>DDL</button>
+          <button id="btnExportTable" class="secondary" disabled><i class="codicon codicon-desktop-download" aria-hidden="true"></i>Export</button>
+          <button id="btnViewDdl" class="secondary" disabled><i class="codicon codicon-code" aria-hidden="true"></i>DDL</button>
         </div>
       </div>
 
@@ -65,13 +80,13 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       <div class="gridSection">
         <div id="tableControls" hidden>
           <div class="gridToolbar">
-            <button id="btnAddRow" class="hasIcon"><i class="codicon codicon-add" aria-hidden="true"></i>Row</button>
+            <button id="btnAddRow"><i class="codicon codicon-add" aria-hidden="true"></i>Row</button>
             <button id="btnDuplicateRow" class="iconBtn" title="Duplicate selected row" aria-label="Duplicate selected row" disabled><i class="codicon codicon-copy" aria-hidden="true"></i></button>
             <button id="btnDeleteRows" class="iconBtn danger" title="Delete selected rows" aria-label="Delete selected rows" disabled><i class="codicon codicon-trash" aria-hidden="true"></i></button>
 
             <span class="toolbarDivider" aria-hidden="true"></span>
 
-            <button id="btnToggleFilter" class="secondary hasIcon" aria-pressed="false"><i class="codicon codicon-filter" aria-hidden="true"></i>Filter</button>
+            <button id="btnToggleFilter" class="secondary" aria-pressed="false"><i class="codicon codicon-filter" aria-hidden="true"></i>Filter</button>
             <span id="filterChips" class="filterChips"></span>
 
             <div class="findBox">
@@ -79,18 +94,18 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
               <input id="findInPage" placeholder="Find in page" aria-label="Find in page" />
             </div>
 
-            <span class="spacer"></span>
-
-            <button id="btnShowAllCols" class="iconBtn" title="Show all columns" aria-label="Show all columns"><i class="codicon codicon-eye" aria-hidden="true"></i></button>
-            <select id="pageSize" class="compactSelect" title="Page size" aria-label="Page size">
-              <option value="25">25</option>
-              <option value="50" selected>50</option>
-              <option value="100">100</option>
-              <option value="250">250</option>
-            </select>
-            <button id="btnPrevPage" class="iconBtn" title="Previous page" aria-label="Previous page"><i class="codicon codicon-chevron-left" aria-hidden="true"></i></button>
-            <button id="btnNextPage" class="iconBtn" title="Next page" aria-label="Next page"><i class="codicon codicon-chevron-right" aria-hidden="true"></i></button>
-            <span id="pageInfo" class="muted" aria-live="polite"></span>
+            <div class="pager">
+              <span id="pageInfo" class="muted" aria-live="polite"></span>
+              <button id="btnShowAllCols" class="iconBtn" title="Show all columns" aria-label="Show all columns" disabled><i class="codicon codicon-eye" aria-hidden="true"></i></button>
+              <select id="pageSize" class="compactSelect" title="Page size" aria-label="Page size">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="250">250</option>
+              </select>
+              <button id="btnPrevPage" class="iconBtn" title="Previous page" aria-label="Previous page"><i class="codicon codicon-chevron-left" aria-hidden="true"></i></button>
+              <button id="btnNextPage" class="iconBtn" title="Next page" aria-label="Next page"><i class="codicon codicon-chevron-right" aria-hidden="true"></i></button>
+            </div>
           </div>
 
           <div id="filterBar" class="filterBar" hidden>
@@ -117,23 +132,23 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
             </label>
             <button id="btnAddFilter" class="secondary">Add filter</button>
             <label class="whereField">Raw WHERE
-              <input id="whereInput" placeholder="e.g. account_role = 'Owner' and events_count = 1" />
+              <input id="whereInput" placeholder="e.g. total > 100" />
             </label>
             <button id="btnApplyFilter" class="secondary">Apply WHERE</button>
             <button id="btnClearFilter" class="secondary">Clear all</button>
-            <span class="filterHint muted">Filters combine with AND (including the raw WHERE) — click a chip to remove it. Shift-click a header to sort by multiple columns.</span>
-          </div>
-
-          <div id="editBar" class="editBar" hidden>
-            <i class="codicon codicon-edit" aria-hidden="true"></i>
-            <span id="editInfo"></span>
-            <span class="spacer"></span>
-            <button id="btnCancelEdits" class="secondary">Revert</button>
-            <button id="btnApplyEdits">Review and submit</button>
+            <span class="filterHint muted">All filters must match.</span>
           </div>
         </div>
 
         <div id="tableGridWrap" class="gridWrap"></div>
+        <div id="editBar" class="editBar" hidden>
+          <i class="codicon codicon-edit" aria-hidden="true"></i>
+          <span id="editInfo"></span>
+          <span class="spacer"></span>
+          <button id="btnDropRefused" class="secondary" hidden></button>
+          <button id="btnCancelEdits" class="secondary">Revert</button>
+          <button id="btnApplyEdits">Review and submit</button>
+        </div>
         <div id="aggregateStrip" class="aggregate muted"></div>
       </div>
 
@@ -172,17 +187,22 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   const showStatus = createStatusBar(elements.statusBar);
   const confirmPreview = createPreviewDialog();
   const viewValue = createValueViewer(showStatus);
-  const sendRequest = connectToHost(handleEvent);
+  const keepFocus = createFocusKeeper(app);
+  keepTabInside(elements.rowDialog);
+  const { sendRequest } = connectToHost(handleEvent);
+  let loadingTimeout;
 
-  elements.btnRefreshTable.addEventListener('click', () => {
-    startLoading();
-    sendRequest('refreshTable');
-  });
+  // The page is named after the table, which is all that is known before it loads.
+  elements.tableTitle.textContent = document.title;
+
+  elements.btnRefreshTable.addEventListener('click', () => load('refreshTable'));
   elements.btnPrevPage.addEventListener('click', () => query({ page: Math.max(0, state.requested.page - 1) }));
   elements.btnNextPage.addEventListener('click', () => query({ page: state.requested.page + 1 }));
   elements.pageSize.addEventListener('change', () => query({ pageSize: Number(elements.pageSize.value), page: 0 }));
   elements.btnShowAllCols.addEventListener('click', () => {
-    state.grid?.getColumns().forEach((column) => column.show());
+    state.grid.getColumns().forEach((column) => column.show());
+    state.grid.redraw(true);
+    keepFocus();
   });
   elements.btnToggleFilter.addEventListener('click', () => {
     const show = elements.filterBar.hidden;
@@ -191,6 +211,9 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   });
   elements.btnExportTable.addEventListener('click', () => sendRequest('exportTable', { selection: selectedRows() }));
 
+  elements.filterOperator.addEventListener('change', () => {
+    elements.filterValue.disabled = NULL_OPERATORS.includes(elements.filterOperator.value);
+  });
   elements.btnAddFilter.addEventListener('click', () => addFilterFromInputs());
   onEnter(elements.filterValue, () => addFilterFromInputs());
   elements.btnApplyFilter.addEventListener('click', () => applyRawWhere());
@@ -202,12 +225,25 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   });
 
   elements.btnApplyEdits.addEventListener('click', () => {
-    setSubmitting(true);
-    sendRequest('previewUpdates', { payload: updatePayload() });
+    // The press may have ended an edit that took back the last change.
+    if (state.edits.size > 0) {
+      setSubmitting(sendRequest('previewUpdates', { payload: updatePayload() }));
+    }
+  });
+  elements.btnDropRefused.addEventListener('click', () => {
+    forgetRows([state.refused]);
+    redraw();
+    showStatus('');
+    keepFocus();
   });
   elements.btnCancelEdits.addEventListener('click', () => {
-    clearEdits();
+    const step = { reverted: new Map() };
+    swapEdits(step);
+    state.undo.push(step);
+    state.redo = [];
     redraw();
+    showStatus('Changes reverted. Undo brings them back.');
+    keepFocus();
   });
 
   elements.btnAddRow.addEventListener('click', () => openRowDialog());
@@ -226,6 +262,7 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   });
   elements.btnCloseDdl.addEventListener('click', () => {
     elements.ddlSection.hidden = true;
+    elements.btnViewDdl.focus();
   });
   elements.btnCopyDdl.addEventListener('click', () => copyText(state.ddl.text, showStatus));
   elements.btnOpenDdl.addEventListener('click', () =>
@@ -238,10 +275,12 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'z') {
       return;
     }
-    if (event.target.closest?.('input, textarea, dialog')) {
+    if (event.target.closest?.('input:not([type="checkbox"]), textarea, dialog')) {
       return;
     }
     event.preventDefault();
+    // VS Code would undo in a text field as well.
+    event.stopPropagation();
     if (event.shiftKey) {
       replay(state.redo, state.undo, 'after');
     } else {
@@ -249,18 +288,27 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     }
   });
 
-  sendRequest('ready');
+  load('ready');
 
   // --- messages ------------------------------------------------------------
 
   function handleEvent(message) {
     switch (message.kind) {
       case 'tableData':
-        if (message.background && state.editingCell) {
+        if (!message.background && message.requestId && state.loading && message.requestId !== state.loading) {
+          break;
+        }
+        rowsArrived(message);
+        if (state.editingCell) {
+          // They would take the editor away, and what is being typed with it.
           state.deferred = message;
         } else {
           showTable(message);
         }
+        break;
+
+      case 'stagedEdits':
+        restoreEdits(message.edits);
         break;
 
       case 'tableCount':
@@ -273,7 +321,9 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         break;
 
       case 'updatePreview':
-        void confirmUpdates(message.statements);
+        if (message.requestId === state.submitting) {
+          void confirmUpdates(message.statements);
+        }
         break;
 
       case 'mutationApplied':
@@ -281,8 +331,7 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         break;
 
       case 'operationCancelled':
-        state.deleting.clear();
-        elements.btnSubmitRow.disabled = false;
+        requestEnded(message.requestId);
         break;
 
       case 'ddl':
@@ -301,9 +350,27 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       default:
         break;
     }
+    keepFocus();
+  }
+
+  function viewOf({ page, pageSize, sort, filters, where }) {
+    return { page, pageSize, sort, filters, where };
+  }
+
+  function rowsArrived(message) {
+    if (!message.background) {
+      stopLoading();
+      if (elements.statusBar.classList.contains('error')) {
+        showStatus('');
+      }
+    }
+    if (!state.loading) {
+      state.requested = viewOf(message);
+    }
   }
 
   function showTable(message) {
+    const { where } = state.active ?? {};
     state.deferred = null;
     state.active = {
       info: message.info,
@@ -317,14 +384,12 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       filters: message.filters,
       where: message.where,
     };
-    if (!message.background) {
-      const { page, pageSize, sort, filters, where } = state.active;
-      state.requested = { page, pageSize, sort, filters, where };
-      elements.whereInput.value = where || '';
-      stopLoading();
+    // Otherwise the field may hold a condition that is not applied yet.
+    if (message.where !== where) {
+      elements.whereInput.value = message.where || '';
     }
-    elements.pageSize.value = String(message.pageSize);
-    applyEnvironment(elements.panelRoot, elements.envBadge, message.environment);
+    elements.pageSize.value = String(state.requested.pageSize);
+    applyEnvironment(elements.panelRoot, elements.envStrip, message.environment);
     dropSettledEdits();
     renderMeta();
     renderGrid();
@@ -332,65 +397,86 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     renderFilterChips();
   }
 
-  function mutationApplied({ mutation, message }) {
-    if (mutation === 'update') {
-      setSubmitting(false);
+  function mutationApplied({ mutation, message, requestId }) {
+    if (requestId === state.submitting) {
+      showAsSaved();
       clearEdits();
-    } else if (mutation === 'delete') {
-      state.deleting.forEach((id) => state.edits.delete(id));
-      const gone = ({ id }) => !state.deleting.has(id);
-      state.undo = state.undo.filter(gone);
-      state.redo = state.redo.filter(gone);
-      state.deleting.clear();
-    } else if (mutation === 'insert') {
+      redraw();
+    } else if (requestId === state.deleting?.requestId) {
+      forgetRows(state.deleting.ids);
+    } else if (requestId === state.inserting) {
       elements.rowDialog.close();
     }
-    renderEditBar();
+    requestEnded(requestId);
     showStatus(message);
   }
 
-  function failed(message) {
+  /** The host is done with a request, whatever came of it. */
+  function requestEnded(requestId) {
+    if (requestId === state.submitting) {
+      setSubmitting(null);
+    } else if (requestId === state.deleting?.requestId) {
+      state.deleting = null;
+    } else if (requestId === state.inserting) {
+      state.inserting = null;
+      elements.btnSubmitRow.disabled = false;
+    }
+  }
+
+  function failed({ message, details, refused, requestId }) {
+    const inserting = requestId === state.inserting;
+    // Without an id it is about a view that was asked for elsewhere.
+    if (!requestId || requestId === state.loading) {
+      loadingFailed(message);
+    }
+    if (requestId === state.submitting && refused) {
+      state.refused = rowId(refused);
+      renderEditBar();
+    }
+    requestEnded(requestId);
+    if (inserting) {
+      elements.rowError.textContent = message;
+    } else if (state.active) {
+      showStatus(message, true);
+    }
+    if (details) {
+      console.error(details);
+    }
+  }
+
+  function loadingFailed(message) {
     stopLoading();
-    setSubmitting(false);
-    state.deleting.clear();
-    elements.btnSubmitRow.disabled = false;
-    if (state.active) {
-      // The view stays where it was, so the next click must start from there.
-      const { page, pageSize, sort, filters, where } = state.active;
-      state.requested = { page, pageSize, sort, filters, where };
-      elements.pageSize.value = String(pageSize);
+    if (!state.active) {
+      elements.tableTitle.textContent = `Could not open ${document.title}`;
+      elements.tableMeta.textContent = '';
+      elements.tableWarning.hidden = false;
+      elements.tableWarning.textContent = message;
+      return;
     }
-    if (elements.rowDialog.open) {
-      elements.rowError.textContent = message.message;
-    } else {
-      showStatus(message.message, true);
-    }
-    if (message.details) {
-      console.error(message.details);
-    }
+    // The view stays where it was, so the next click must start from there.
+    state.requested = viewOf(state.deferred ?? state.active);
+    elements.pageSize.value = String(state.requested.pageSize);
   }
 
   function query(changes) {
-    if (!state.active) {
-      return;
+    if (state.active) {
+      state.requested = { ...state.requested, ...changes };
+      load('queryTableRows', state.requested);
     }
-    state.requested = { ...state.requested, ...changes };
-    startLoading();
-    sendRequest('queryTableRows', state.requested);
   }
 
-  let loadingTimeout;
-
-  function startLoading() {
+  function load(kind, payload) {
     window.clearTimeout(loadingTimeout);
     // Most pages arrive at once; only a wait worth mentioning is mentioned.
-    loadingTimeout = window.setTimeout(() => showStatus('Loading…'), 400);
+    loadingTimeout = window.setTimeout(() => showStatus('Loading…', false, true), 400);
     elements.tableGridWrap.setAttribute('aria-busy', 'true');
+    state.loading = sendRequest(kind, payload);
   }
 
   function stopLoading() {
     window.clearTimeout(loadingTimeout);
     elements.tableGridWrap.removeAttribute('aria-busy');
+    state.loading = null;
     if (elements.statusBar.textContent === 'Loading…') {
       showStatus('');
     }
@@ -434,7 +520,9 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         showStatus('Enter a value for the filter.', true);
         return;
       }
-      filter.value = TEXT_OPERATORS.includes(operator) ? text : parseInputToScalar(text, column);
+      filter.value = TEXT_OPERATORS.includes(operator)
+        ? text
+        : parseInputToScalar(text, column, exampleOf(column));
       filter.binary = column.isBinary && !TEXT_OPERATORS.includes(operator);
       if (filter.value === null) {
         showStatus('Use "is null" to find rows without a value.', true);
@@ -445,15 +533,25 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     addFilter(filter);
   }
 
+  /** A value the column holds. SQLite columns without a type do not say what to expect. */
+  function exampleOf(column) {
+    return state.active.rows.map((row) => row.values[column.name]).find((value) => value !== null);
+  }
+
+  function isSameFilter(a, b) {
+    return a.column === b.column && a.operator === b.operator && scalarEquals(a.value, b.value);
+  }
+
   function addFilter(filter) {
     const filters = state.requested.filters ?? [];
-    const known = filters.some(
-      (existing) =>
-        existing.column === filter.column &&
-        existing.operator === filter.operator &&
-        scalarEquals(existing.value, filter.value),
-    );
+    const known = filters.some((existing) => isSameFilter(existing, filter));
     query({ filters: known ? filters : [...filters, filter], page: 0 });
+  }
+
+  function removeFilter(filter) {
+    // Not from the chips on screen: another one may be on its way out already.
+    const rest = (state.requested.filters ?? []).filter((existing) => !isSameFilter(existing, filter));
+    query({ filters: rest.length ? rest : undefined, page: 0 });
   }
 
   function applyRawWhere() {
@@ -462,12 +560,11 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   function renderFilterChips() {
     const { filters = [], where } = state.active;
-    const chips = filters.map((filter, index) => {
+    const chips = filters.map((filter) => {
       const value = NULL_OPERATORS.includes(filter.operator) ? '' : ` ${displayText(filter.value)}`;
-      return filterChip(`${filter.column} ${OP_LABELS[filter.operator] ?? filter.operator}${value}`, () => {
-        const rest = filters.filter((_, position) => position !== index);
-        query({ filters: rest.length ? rest : undefined, page: 0 });
-      });
+      return filterChip(`${filter.column} ${OP_LABELS[filter.operator] ?? filter.operator}${value}`, () =>
+        removeFilter(filter),
+      );
     });
     if (where) {
       chips.push(filterChip(`WHERE ${where}`, () => query({ where: undefined, page: 0 })));
@@ -489,13 +586,20 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   function renderMeta() {
     const { info } = state.active;
     elements.tableTitle.textContent = `${info.schema}.${info.name}`;
-    elements.tableMeta.textContent = `${info.objectType.toUpperCase()} • ${info.columns.length} columns`;
+    const columns = info.columns.length;
+    elements.tableMeta.textContent =
+      `${info.objectType === 'view' ? 'View' : 'Table'} · ${columns} column${columns === 1 ? '' : 's'}`;
+    if (info.readOnly) {
+      const note = document.createElement('span');
+      note.textContent = 'read-only';
+      note.title = info.readOnlyReason || 'Read-only object.';
+      elements.tableMeta.append(' · ', note);
+    }
     elements.tableControls.hidden = false;
     elements.btnViewDdl.disabled = false;
     elements.btnExportTable.disabled = false;
     elements.btnAddRow.disabled = info.readOnly;
-    elements.tableWarning.hidden = !info.readOnly;
-    elements.tableWarning.textContent = info.readOnly ? info.readOnlyReason || 'Read-only object.' : '';
+    elements.tableWarning.hidden = true;
     renderPaging();
     renderEditBar();
     updateSelection();
@@ -524,28 +628,18 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   function renderAggregates(selected) {
     const { info, relations, rows } = state.active;
-    const scope = selected.length ? `${selected.length} selected` : `${rows.length} loaded`;
-    const parts = [`Rows: ${scope}`];
+    const parts = selected.length ? [`${selected.length} selected`] : [];
     for (const column of info.columns) {
       // Adding up ids says nothing.
       const isId = column.isPrimaryKey || column.isAutoIncrement || referencesOf(column.name, relations).length > 0;
       if (isId || !isNumericColumn(column)) {
         continue;
       }
-      const numbers = (selected.length ? selected : rows)
-        .map((row) => currentValue(row, column.name))
-        .filter((value) => value !== null && value !== '' && Number.isFinite(Number(value)))
-        .map(Number);
-      if (numbers.length === 0) {
-        continue;
+      const totals = totalsOf((selected.length ? selected : rows).map((row) => currentValue(row, column.name)));
+      if (totals) {
+        const { sum, average, min, max } = totals;
+        parts.push(`${column.name}: sum ${sum} · avg ${average} · min ${min} · max ${max}`);
       }
-      const sum = numbers.reduce((total, value) => total + value, 0);
-      const format = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
-      parts.push(
-        `${column.name}: sum ${format(sum)} · avg ${format(sum / numbers.length)} · min ${format(
-          Math.min(...numbers),
-        )} · max ${format(Math.max(...numbers))}`,
-      );
     }
     elements.aggregateStrip.replaceChildren(
       ...parts.map((text) => Object.assign(document.createElement('span'), { textContent: text })),
@@ -560,43 +654,55 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     if (state.grid && state.gridSignature === signature) {
       // Same table: swap the rows in place, so column widths, order,
       // visibility, and scroll position survive paging and refreshing.
-      renderTitles();
       redraw();
       return;
     }
 
     state.gridSignature = signature;
     state.gridReady = false;
+    elements.btnShowAllCols.disabled = true;
     state.titles.clear();
     state.grid?.destroy();
     const { rows } = state.active;
     const grid = new Tabulator(elements.tableGridWrap, {
       data: gridData(),
       columns: gridColumns(),
-      index: '_i',
-      // Fields are positional, never paths; column names may contain dots.
-      nestedFieldSeparator: false,
-      layout: 'fitDataStretch',
-      height: '100%',
+      ...GRID_OPTIONS,
       movableColumns: true,
-      selectableRows: true,
-      placeholder: 'No rows.',
-      reactiveData: false,
-      rowHeight: 28,
-      columnDefaults: { resizable: true, headerSort: false },
+      // Only by their checkbox: a click in a row is mostly the start of an edit.
+      selectableRows: 'highlight',
+      placeholder: () => (elements.findInPage.value.trim() ? 'No matches on this page.' : 'No rows.'),
+      rowFormatter: (row) => {
+        const number = state.active.page * state.active.pageSize + row.getIndex() + 1;
+        row.getElement().querySelector('.dbx-select-col input')?.setAttribute('aria-label', `Select row ${number}`);
+      },
+      columnDefaults: { ...COLUMN_DEFAULTS, headerSort: false },
     });
+    elements.tableGridWrap.setAttribute('aria-label', `${info.schema}.${info.name}`);
+    redrawOnResize(grid, elements.tableGridWrap);
+    addGridKeys(grid, elements.tableGridWrap, () =>
+      (elements.editBar.hidden ? elements.findInPage : elements.btnApplyEdits).focus(),
+    );
     grid.on('tableBuilt', () => {
       state.gridReady = true;
+      elements.tableGridWrap
+        .querySelector('.tabulator-header input')
+        .setAttribute('aria-label', 'Select all rows');
       if (state.active.rows !== rows) {
         redraw();
       }
       applyFind();
       updateSelection();
     });
+    // The host sorts, so Tabulator has just marked every column as unsorted.
+    grid.on('dataSorted', () => renderTitles());
     grid.on('rowSelectionChanged', () => {
       if (state.grid === grid) {
         updateSelection();
       }
+    });
+    grid.on('columnVisibilityChanged', () => {
+      elements.btnShowAllCols.disabled = grid.getColumns().every((column) => column.isVisible());
     });
     grid.on('cellEditing', () => {
       state.editingCell = true;
@@ -613,19 +719,16 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     if (!state.gridReady) {
       return;
     }
+    closeMenu(grid);
     const selected = new Set(grid.getSelectedData().map((item) => item._id));
-    grid
-      .replaceData(gridData())
-      .then(() => {
-        // The same rows stay selected, wherever they are now.
-        const again = grid.getRows().filter((row) => row.getData()._id && selected.has(row.getData()._id));
-        if (again.length > 0) {
-          grid.selectRow(again);
-        }
-        applyFind();
-        updateSelection();
-      })
-      .catch((error) => console.error(error));
+    replaceRows(grid, gridData(), findRows);
+    // The same rows stay selected, wherever they are now.
+    const again = grid.getRows().filter((row) => row.getData()._id && selected.has(row.getData()._id));
+    if (again.length > 0) {
+      grid.selectRow(again);
+    }
+    deselectHidden();
+    updateSelection();
   }
 
   function editingEnded() {
@@ -671,24 +774,29 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       selection,
       ...info.columns.map((column, position) => {
         const editable = !info.readOnly && isEditable(column);
+        const alignment = isNumericColumn(column) ? 'right' : 'left';
         return {
           title: column.name,
           field: `c${position}`,
-          minWidth: 80,
-          hozAlign: isNumericColumn(column) ? 'right' : 'left',
-          headerTooltip: escapeHtml(describeColumn(column, relations)),
+          hozAlign: alignment,
+          headerHozAlign: alignment,
           titleFormatter: () => {
             const title = document.createElement('span');
+            title.className = 'dbx-col-title';
+            title.tabIndex = 0;
+            title.title = describeColumn(column, relations);
+            title.setAttribute('role', 'button');
             state.titles.set(column.name, title);
             renderTitle(title, column);
             return title;
           },
           formatter: (cell) => renderCell(cell, column),
-          editor: editable ? cellEditor(column) : undefined,
+          editor: editable ? cellEditor(column, showStatus) : undefined,
           editable: (cell) => editable && !state.submitting && Boolean(rowOf(cell)?.key),
           cellEdited: (cell) => cellEdited(cell, column),
           headerClick: (event) => toggleSort(column.name, event.shiftKey),
-          headerMenu: () => headerMenu(),
+          headerMenu: (event, component) => headerMenu(component),
+          headerContextMenu: (event, component) => headerMenu(component),
           contextMenu: (event, cell) => cellMenu(cell, column),
         };
       }),
@@ -710,6 +818,19 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       const title = state.titles.get(column.name);
       if (title) {
         renderTitle(title, column);
+      }
+    }
+    makeRoomForArrows();
+  }
+
+  /** The arrow of a sort was not there when its column was measured. */
+  function makeRoomForArrows() {
+    for (const column of state.gridReady ? state.grid.columnManager.getRealColumns() : []) {
+      const name = column.element.querySelector('.dbx-sort') && column.element.querySelector('.dbx-col-name');
+      const missing = name && !column.widthFixed ? name.scrollWidth - name.clientWidth : 0;
+      const width = Math.min(column.getWidth() + missing, COLUMN_DEFAULTS.maxInitialWidth);
+      if (missing > 0 && width > column.getWidth()) {
+        column.setWidthActual(width);
       }
     }
   }
@@ -738,15 +859,17 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     }
 
     const index = sort.findIndex((spec) => spec.column === column.name);
+    const order = { asc: 'ascending', desc: 'descending' }[sort[index]?.direction] ?? 'none';
+    title.closest('.tabulator-col')?.setAttribute('aria-sort', order);
     if (index !== -1) {
       const arrow = document.createElement('span');
       arrow.className = 'dbx-sort';
       arrow.textContent = sort[index].direction === 'asc' ? '▲' : '▼';
       if (sort.length > 1) {
-        const order = document.createElement('span');
-        order.className = 'dbx-sort-order';
-        order.textContent = String(index + 1);
-        arrow.append(order);
+        const rank = document.createElement('span');
+        rank.className = 'dbx-sort-order';
+        rank.textContent = String(index + 1);
+        arrow.append(rank);
       }
       title.append(' ', arrow);
     }
@@ -771,7 +894,7 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     for (const link of referencesOf(column.name, relations)) {
       parts.push(`references ${link.table}`);
     }
-    return `${column.name} — ${parts.join(' · ')}`;
+    return `${column.name} — ${parts.join(' · ')}. Shift-click to sort by several columns.`;
   }
 
   /** Show whether a cell is edited, and whether someone else edited it too. */
@@ -781,12 +904,13 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     element.classList.toggle('dbx-cell-edited', isEdited(row, column.name));
     element.classList.toggle('dbx-cell-conflict', conflict);
     element.title = conflict
-      ? `Changed in the database since you edited it. It is now: ${displayText(row.values[column.name]) || 'NULL'}`
+      ? `This row changed in the database since you edited it. The value is now: ${displayText(row.values[column.name]) || 'NULL'}`
       : '';
   }
 
   function renderCell(cell, column) {
     const row = rowOf(cell);
+    cell.getElement().tabIndex = 0;
     if (row) {
       markCell(cell, row, column);
     }
@@ -841,13 +965,20 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   }
 
   function applyFind() {
-    const { grid } = state;
-    if (!state.gridReady) {
-      return;
+    if (state.gridReady) {
+      findRows();
+      deselectHidden();
     }
+  }
+
+  function findRows() {
+    const { grid } = state;
     const term = elements.findInPage.value.trim().toLowerCase();
     if (!term) {
-      grid.clearFilter(true);
+      // Clearing no filter would draw every row a second time.
+      if (grid.getFilters().length > 0) {
+        grid.clearFilter(true);
+      }
       return;
     }
     grid.setFilter((item) =>
@@ -855,7 +986,11 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         ([field, value]) => field.startsWith('c') && displayText(value).toLowerCase().includes(term),
       ),
     );
-    // A row nobody can see must not be deleted along with the visible ones.
+  }
+
+  /** A row nobody can see must not be deleted along with the visible ones. */
+  function deselectHidden() {
+    const { grid } = state;
     const visible = new Set(grid.getRows('active').map((row) => row.getIndex()));
     const hidden = grid.getSelectedRows().filter((row) => !visible.has(row.getIndex()));
     if (hidden.length > 0) {
@@ -865,22 +1000,32 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   // --- menus and relations -------------------------------------------------
 
-  function headerMenu() {
+  function headerMenu(column) {
+    const { frozen } = column.getDefinition();
     return [
-      { label: 'Hide column', action: (event, column) => column.hide() },
-      {
-        label: 'Freeze / unfreeze column',
-        action: (event, column) => {
-          const definition = column.getDefinition();
-          column
-            .updateDefinition({ ...definition, frozen: !definition.frozen })
-            .catch(() => showStatus('This column cannot be frozen.', true));
-        },
-      },
+      { label: 'Hide column', action: () => column.hide() },
+      { label: frozen ? 'Unfreeze column' : 'Freeze column', action: () => setFrozen(column, !frozen) },
     ];
   }
 
+  function setFrozen(column, frozen) {
+    // Tabulator freezes a column to the left only if all before it are frozen.
+    const others = state.grid.getColumns().filter((other) => other !== column && other.getDefinition().frozen);
+    column.move(others.at(-1), true);
+    // It is replaced by a new one, but laid out once more, and must not count as frozen by then.
+    column.getDefinition().frozen = false;
+    column
+      .updateDefinition({ frozen })
+      .then(() => {
+        renderTitles();
+        // Rows out of view lack a cell for the new column, which moving another one trips over.
+        redraw();
+      })
+      .catch(() => showStatus('This column cannot be frozen.', true));
+  }
+
   function cellMenu(cell, column) {
+    finishEditing();
     const row = rowOf(cell);
     const value = cell.getValue();
     const menu = [
@@ -888,6 +1033,8 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
       { label: 'Copy value', action: () => copyText(displayText(value), showStatus) },
       {
         label: 'Filter by this value',
+        // Spatial values are only shown as text, so there is nothing to compare.
+        disabled: !column.isEditable && value !== null,
         // Adds to the active filters, so repeating it drills down.
         action: () =>
           addFilter(
@@ -916,7 +1063,10 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         menu.push({
           label: 'Overwrite the new value with mine',
           action: () => {
-            editOf(row).original[column.name] = row.values[column.name];
+            const edit = editOf(row);
+            edit.original[column.name] = row.values[column.name];
+            edit.shown = row;
+            editsChanged();
             redraw();
           },
         });
@@ -981,34 +1131,55 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   function currentValue(row, column) {
     const edit = editOf(row);
-    return edit && column in edit.changes ? edit.changes[column] : row.values[column];
+    return edit && Object.hasOwn(edit.changes, column) ? edit.changes[column] : row.values[column];
   }
 
   /** What was on screen when the first of the staged edits was made. */
   function originalValue(row, column) {
     const edit = editOf(row);
-    return edit && column in edit.original ? edit.original[column] : row.values[column];
+    return edit && Object.hasOwn(edit.original, column) ? edit.original[column] : row.values[column];
   }
 
   function isEdited(row, column) {
     const edit = editOf(row);
-    return edit !== undefined && column in edit.changes;
+    return edit !== undefined && Object.hasOwn(edit.changes, column);
   }
 
-  /** The database changed a cell that has an edit staged against its old value. */
+  /**
+   * The database changed a cell that has an edit staged against its old value.
+   * A row addressed by its rowid is another one if anything about it changed.
+   */
   function hasConflict(row, column) {
-    return isEdited(row, column) && !scalarEquals(originalValue(row, column), row.values[column]);
+    if (!isEdited(row, column)) {
+      return false;
+    }
+    const { shown } = editOf(row);
+    return (
+      !scalarEquals(originalValue(row, column), row.values[column]) ||
+      (row.key.kind === 'rowid' &&
+        Object.keys(row.values).some((name) => !scalarEquals(shown.values[name], row.values[name])))
+    );
   }
 
   function revertCell(row, column) {
     const id = rowId(row.key);
     const original = originalValue(row, column);
-    stage({ id, key: row.key, column, original }, original);
-    const other = (step) => step.id !== id || step.column !== column;
-    state.undo = state.undo.filter(other);
-    state.redo = state.redo.filter(other);
+    stage({ id, row, column, original }, original);
+    forgetSteps((step) => step.id === id && step.column === column);
+    editsChanged();
     redraw();
-    renderEditBar();
+  }
+
+  function forgetSteps(matches) {
+    state.undo = state.undo.filter((step) => !matches(step));
+    state.redo = state.redo.filter((step) => !matches(step));
+  }
+
+  function forgetRows(ids) {
+    const reverted = [...state.undo, ...state.redo].map((step) => step.reverted).filter(Boolean);
+    ids.forEach((id) => [state.edits, ...reverted].forEach((edits) => edits.delete(id)));
+    forgetSteps((step) => ids.includes(step.id));
+    editsChanged();
   }
 
   function isBytes(row, column) {
@@ -1022,7 +1193,7 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     }
     const step = {
       id: rowId(row.key),
-      key: row.key,
+      row,
       column: column.name,
       original: originalValue(row, column.name),
       binary: row.binary?.includes(column.name) ?? false,
@@ -1033,11 +1204,18 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     state.undo.push(step);
     state.redo = [];
     markCell(cell, row, column);
-    renderEditBar();
+    editsChanged();
   }
 
-  function stage({ id, key, column, original, binary }, value) {
-    const edit = state.edits.get(id) ?? { key, changes: {}, original: {}, binary: [] };
+  function stage({ id, row, column, original, binary }, value) {
+    const edit = state.edits.get(id) ?? {
+      key: row.key,
+      shown: row,
+      // Filled by column name, and a column can be called `__proto__`.
+      changes: Object.create(null),
+      original: Object.create(null),
+      binary: [],
+    };
     delete edit.changes[column];
     delete edit.original[column];
     edit.binary = edit.binary.filter((name) => name !== column);
@@ -1057,30 +1235,72 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   function replay(from, to, value) {
     const step = state.submitting ? undefined : from.pop();
-    if (step) {
+    if (step?.reverted) {
+      swapEdits(step);
+    } else if (step) {
       stage(step, step[value]);
+      editsChanged();
+    }
+    if (step) {
       to.push(step);
       redraw();
-      renderEditBar();
     }
+  }
+
+  /** Revert all edits at once, or bring them back. */
+  function swapEdits(step) {
+    [state.edits, step.reverted] = [step.reverted, state.edits];
+    editsChanged();
   }
 
   function clearEdits() {
     state.edits.clear();
-    state.undo = [];
-    state.redo = [];
-    renderEditBar();
+    forgetSteps(() => true);
+    editsChanged();
+  }
+
+  /** The host keeps a copy of the edits, for when this page is closed or loaded anew. */
+  function editsChanged() {
+    state.refused = null;
+    whenReleased(renderEditBar);
+    sendRequest('stagedEdits', { edits: [...state.edits.values()] });
+  }
+
+  function restoreEdits(edits) {
+    const record = (values) => Object.assign(Object.create(null), values);
+    for (const edit of edits) {
+      state.edits.set(rowId(edit.key), {
+        ...edit,
+        changes: record(edit.changes),
+        original: record(edit.original),
+      });
+    }
+    editsChanged();
+    redraw();
+  }
+
+  /** What was saved is what the grid shows, so edits made before the new rows arrive replace that. */
+  function showAsSaved() {
+    state.active.rows = state.active.rows.map((row) => {
+      const edit = editOf(row);
+      return edit ? { ...row, values: { ...row.values, ...edit.changes } } : row;
+    });
   }
 
   /** Forget edits the database already agrees with. */
   function dropSettledEdits() {
+    let dropped = false;
     for (const row of state.active.rows) {
       const edit = editOf(row);
       for (const [column, value] of Object.entries(edit?.changes ?? {})) {
         if (scalarEquals(value, row.values[column])) {
-          stage({ id: rowId(row.key), key: row.key, column, original: value }, value);
+          stage({ id: rowId(row.key), row, column, original: value }, value);
+          dropped = true;
         }
       }
+    }
+    if (dropped) {
+      editsChanged();
     }
   }
 
@@ -1090,6 +1310,12 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     const elsewhere = [...state.edits.keys()].filter((id) => !here.has(id)).length;
     const rows = state.edits.size;
     elements.editBar.hidden = rows === 0;
+    const refused = state.edits.get(state.refused);
+    elements.btnDropRefused.hidden = !refused;
+    if (refused) {
+      const row = Object.entries(refused.key.values).map(([name, value]) => `${name} = ${displayText(value)}`).join(', ');
+      elements.btnDropRefused.textContent = `Discard changes to ${row.length > 40 ? `${row.slice(0, 40)}…` : row}`;
+    }
     elements.editInfo.textContent =
       `${cells} change${cells === 1 ? '' : 's'} in ${rows} row${rows === 1 ? '' : 's'}` +
       (elsewhere > 0 ? ` (${elsewhere} not shown on this page)` : '');
@@ -1098,10 +1324,11 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
     }
   }
 
-  function setSubmitting(submitting) {
-    state.submitting = submitting;
-    elements.btnApplyEdits.disabled = submitting;
-    elements.btnCancelEdits.disabled = submitting;
+  function setSubmitting(requestId) {
+    state.submitting = requestId;
+    for (const button of [elements.btnApplyEdits, elements.btnCancelEdits, elements.btnDropRefused]) {
+      button.disabled = requestId !== null;
+    }
   }
 
   function updatePayload() {
@@ -1112,9 +1339,10 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   async function confirmUpdates(statements) {
     const apply = await confirmPreview({ statements, environment: state.active.environment });
     if (apply) {
-      sendRequest('updateRows', { payload: updatePayload() });
+      setSubmitting(sendRequest('updateRows', { payload: updatePayload() }));
     } else {
-      setSubmitting(false);
+      setSubmitting(null);
+      keepFocus();
     }
   }
 
@@ -1126,13 +1354,12 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
   }
 
   function deleteSelectedRows() {
-    const keys = selectedRows()
-      .map((row) => row.key)
-      .filter(Boolean);
+    const shown = selectedRows().filter((row) => row.key);
+    const keys = shown.map((row) => row.key);
     const { info } = state.active;
-    state.deleting = new Set(keys.map(rowId));
     // The host asks for confirmation; a webview cannot open a native dialog.
-    sendRequest('deleteRows', { payload: { schema: info.schema, table: info.name, keys } });
+    const requestId = sendRequest('deleteRows', { payload: { schema: info.schema, table: info.name, keys, shown } });
+    state.deleting = { requestId, ids: keys.map(rowId) };
   }
 
   function openRowDialog() {
@@ -1142,9 +1369,14 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
         const label = document.createElement('label');
         const input = document.createElement('input');
         input.dataset.column = column.name;
+        if (isTextColumn(column)) {
+          keepPastedLines(input);
+        }
         if (column.isAutoIncrement) {
           input.placeholder = 'assigned automatically';
           input.disabled = true;
+        } else if (column.isRowId) {
+          input.placeholder = 'assigned automatically';
         } else if (column.defaultValue !== undefined) {
           input.placeholder = `default: ${column.defaultValue}`;
         } else {
@@ -1167,16 +1399,16 @@ import { isNumericColumn, isTextColumn, parseInputToScalar, scalarEquals } from 
 
   function submitRow() {
     const { info } = state.active;
-    const values = {};
-    for (const input of elements.rowFields.querySelectorAll('input:enabled')) {
-      const column = info.columns.find(({ name }) => name === input.dataset.column);
-      if (input.value !== '') {
-        values[column.name] = input.value === "''" ? '' : parseInputToScalar(input.value, column);
-      }
-    }
+    const filled = [...elements.rowFields.querySelectorAll('[data-column]:enabled')].filter(({ value }) => value !== '');
+    const values = Object.fromEntries(
+      filled.map(({ value, dataset }) => {
+        const column = info.columns.find(({ name }) => name === dataset.column);
+        return [column.name, value === "''" ? '' : parseInputToScalar(value, column, exampleOf(column))];
+      }),
+    );
     elements.rowError.textContent = '';
     elements.btnSubmitRow.disabled = true;
-    sendRequest('insertRow', { payload: { schema: info.schema, table: info.name, values } });
+    state.inserting = sendRequest('insertRow', { payload: { schema: info.schema, table: info.name, values } });
   }
 
   function renderDdl() {

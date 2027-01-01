@@ -29,18 +29,24 @@ function isSwitch(column: TypedColumn): boolean {
   return /^(bit|bool)/.test(baseType(column));
 }
 
-export function parseInputToScalar(text: string, column: TypedColumn): Scalar {
+/**
+ * `replaced` is the value the input takes the place of. In a SQLite column
+ * without a type, only that tells whether `5` is meant as a number.
+ */
+export function parseInputToScalar(text: string, column: TypedColumn, replaced?: Scalar): Scalar {
   // Exactly NULL, so that a person called Null can be stored.
   if (text === 'NULL') {
     return null;
   }
+  const trimmed = text.trim();
   if (isTextColumn(column)) {
-    return text;
+    return (typeof replaced === 'number' ? exactNumber(trimmed) : undefined) ?? text;
   }
 
-  const trimmed = text.trim();
   if (trimmed === '') {
-    return column.nullable ? null : '';
+    // No number or date is empty. If the column needs a value, the database
+    // says so; SQLite would store an empty text without a word.
+    return column.nullable || !column.isBinary || isSwitch(column) ? null : '';
   }
   if (isTemporalColumn(column)) {
     return trimmed.toLowerCase() === 'now()' ? currentTime(baseType(column)) : trimmed;
@@ -51,13 +57,20 @@ export function parseInputToScalar(text: string, column: TypedColumn): Scalar {
       return word === 'true' ? 1 : 0;
     }
   }
-  if (isSwitch(column) || isNumericColumn(column)) {
-    // Digits a JavaScript number cannot hold stay text; the database reads
-    // them exactly. `1.50` would also lose its zero.
-    const value = Number(trimmed);
-    return String(value) === trimmed ? value : trimmed;
+  if (isSwitch(column) || isNumericColumn(column) || typeof replaced === 'number') {
+    return exactNumber(trimmed) ?? trimmed;
   }
   return trimmed;
+}
+
+/**
+ * The number `text` spells, unless something would be lost: the zero of `1.50`,
+ * or digits past 2^53, where the number may be another one even though it is
+ * printed the same. The database reads those exactly from the text.
+ */
+function exactNumber(text: string): number | undefined {
+  const value = Number(text);
+  return Math.abs(value) <= Number.MAX_SAFE_INTEGER && String(value) === text ? value : undefined;
 }
 
 /** `now()` in the shape the column stores. */
@@ -73,6 +86,10 @@ function currentTime(type: string): string {
       return time;
     case 'year':
       return String(now.getFullYear());
+    case 'timestamp':
+      // A moment, and MySQL reads one in its own time zone. Whoever writes the
+      // SQL lets the database fill it in.
+      return 'now()';
     default:
       return `${date} ${time}`;
   }

@@ -13,13 +13,24 @@ Then press `F5` in VS Code to launch the Extension Development Host.
 
 VS Code 1.103 or newer. There are no native modules to build: SQLite comes with VS Code's own Node.js.
 
+## Package
+
+```bash
+npm run check-package
+npx @vscode/vsce package
+```
+
+`check-package` packages the extension into a temporary folder (it needs `unzip`). It fails if the package has a file that is not expected, a path of your machine or a private key, or if a database driver loads before a connection needs it. A new file that should ship goes into `.vscodeignore` and into the list in `test/checkPackage.js`.
+
+The production build bundles what the extension uses from `node_modules` into `dist/`, and writes the licences of those packages to `THIRD_PARTY_NOTICES.txt`. Keep such packages under `dependencies`, so that `npm audit --omit=dev` covers everything that ships. Tabulator is pinned to one version, because the grid uses its internals.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-The tests run against real SQLite files. Point them at a scratch MySQL database to run the same tests there too. **They drop and recreate that database**, so never use one you need:
+The tests run against real SQLite files. Point them at a scratch MySQL database to run the same tests there too. **They drop and recreate that database**, so never use one you need. Test files run at the same time, each in a database of its own: `scratch_worker0`, `scratch_worker1`, and so on. The user has to be allowed to create those.
 
 ```bash
 OPENVSDB_TEST_MYSQL=mysql://root:secret@127.0.0.1:3306/scratch npm test

@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { SqlDialect } from '../sql/identifier';
+import { isWord, significantTokens } from '../sql/lexer';
 
 const HISTORY_STATE_KEY = 'dbExplorer.queryHistory';
 const HISTORY_LIMIT = 200;
@@ -29,8 +31,9 @@ export class QueryHistoryStore {
     return Array.isArray(existing) ? existing : [];
   }
 
-  async record(entry: QueryHistoryEntry): Promise<void> {
-    if (entry.sql.length > MAX_SQL_LENGTH) {
+  async record(entry: QueryHistoryEntry, dialect: SqlDialect): Promise<void> {
+    // Passwords belong in secret storage, not in a list of recent queries.
+    if (entry.sql.length > MAX_SQL_LENGTH || holdsPassword(entry.sql, dialect)) {
       return;
     }
     const next = pushHistoryEntry(await this.list(), entry, HISTORY_LIMIT);
@@ -57,4 +60,23 @@ export function pushHistoryEntry(
     (item) => !(item.connectionId === entry.connectionId && item.sql === entry.sql),
   );
   return [entry, ...withoutDuplicate].slice(0, limit);
+}
+
+/** `IDENTIFIED BY '…'`, `SET PASSWORD FOR …`, `MASTER_PASSWORD = '…'`, `PASSWORD('…')` */
+function holdsPassword(sql: string, dialect: SqlDialect): boolean {
+  // What is in `/*! … */` runs, too.
+  const tokens = significantTokens(sql.replace(/\/\*M?!\d*([\s\S]*?)\*\//g, ' $1 '), dialect);
+  return tokens.some((token, index) => {
+    const next = tokens[index + 1];
+    if (isWord(token, 'IDENTIFIED')) {
+      return isWord(next, 'BY', 'WITH', 'VIA');
+    }
+    // A name, quoted or not, but no text that ends like one.
+    if (!/password[`"\]]?$/i.test(token.text)) {
+      return false;
+    }
+    const value = next && /^[=(]$/.test(next.text) ? tokens[index + 2] : next;
+    const hasValue = value?.kind === 'string' && value.text.length > 2;
+    return hasValue || (isWord(next, 'FOR') && isWord(tokens[index - 1], 'SET'));
+  });
 }

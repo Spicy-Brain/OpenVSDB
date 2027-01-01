@@ -21,7 +21,7 @@ export const EXPORT_FORMATS: ExportFormatSpec[] = [
   { format: 'csv', label: 'CSV', extension: 'csv' },
   { format: 'tsv', label: 'TSV', extension: 'tsv' },
   { format: 'json', label: 'JSON', extension: 'json' },
-  { format: 'sql', label: 'SQL (CREATE + INSERTs)', extension: 'sql' },
+  { format: 'sql', label: 'SQL INSERTs', extension: 'sql' },
   { format: 'markdown', label: 'Markdown table', extension: 'md' },
 ];
 

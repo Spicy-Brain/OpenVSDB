@@ -1,7 +1,8 @@
-import { quoteIdentifier } from '../sql/identifier';
+import { quoteIdentifier, quoteQualifiedIdentifier } from '../sql/identifier';
 import { isWord, significantTokens } from '../sql/lexer';
 import { sqlLiteral } from '../sql/literals';
 import { buildInsert, rowIdAlias } from '../sql/mutations';
+import { columnSql } from '../sql/columnValues';
 import { buildTableSelect, normalizePage } from '../sql/tableSelect';
 import {
   ColumnInfo,
@@ -10,6 +11,7 @@ import {
   ForeignKeyLink,
   InsertRowRequest,
   RawValue,
+  SchemaNode,
   SqliteConnectionMeta,
   TableInfo,
   TableQuery,
@@ -17,7 +19,7 @@ import {
   TableRelations,
   UpdateRowsRequest,
 } from '../types';
-import { DatabaseClient, DatabaseSession, SessionOptions } from './client';
+import { DatabaseClient, DatabaseSession, QueryCancelledError, SessionOptions } from './client';
 import { UniqueIndexCandidate, chooseWritableKey } from './keyStrategy';
 import { toRowData } from './rows';
 import { assertWritable, writeDeletes, writeUpdates } from './rowWriter';
@@ -26,6 +28,8 @@ import { SqliteSession, sqliteExecutor, sqliteTransaction } from './sqliteSessio
 import { baseType } from './valueCodec';
 
 const COUNT_TIMEOUT_MS = 5000;
+/** Most reads are done sooner than a new process would be up. */
+const CANCEL_GRACE_MS = 100;
 
 /** `hidden` in PRAGMA table_xinfo. */
 const HIDDEN_VIRTUAL_TABLE_COLUMN = 1;
@@ -39,11 +43,15 @@ export class SqliteClient implements DatabaseClient {
   readonly dialect = 'sqlite' as const;
   private readonly sessions = new Set<SqliteSession>();
   private queue: Promise<unknown> = Promise.resolve();
+  /** Ends each count that is running. */
+  private readonly counts = new Set<() => void>();
+  private restarting = false;
+  private disposed = false;
 
   private constructor(
     private readonly filePath: string,
     readonly readOnly: boolean,
-    private readonly host: SqliteProcess,
+    private host: SqliteProcess,
   ) {}
 
   static async create(connection: SqliteConnectionMeta, readOnly: boolean): Promise<SqliteClient> {
@@ -52,18 +60,25 @@ export class SqliteClient implements DatabaseClient {
   }
 
   isAlive(): boolean {
-    return this.host.isAlive();
+    return this.restarting || this.host.isAlive();
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.stopCounts();
     await Promise.all([...this.sessions].map((session) => session.dispose()));
-    this.host.close(new Error('The connection was closed.'));
+    await this.host.close(new Error('The connection was closed.'));
   }
 
   async openSession(options: SessionOptions = {}): Promise<DatabaseSession> {
     const readOnly = this.readOnly || Boolean(options.readOnly);
     const host = await SqliteProcess.open(this.filePath, readOnly);
-    const session = new SqliteSession(host, readOnly);
+    const session = new SqliteSession(host, readOnly, (schema, name) => this.loadTableInfo(schema, name, 'table', host));
+    if (this.disposed) {
+      // Closed while the session was still being opened.
+      await session.dispose();
+      throw new Error('The connection was closed.');
+    }
     this.sessions.add(session);
     void host.closed.then(() => {
       this.sessions.delete(session);
@@ -73,7 +88,7 @@ export class SqliteClient implements DatabaseClient {
   }
 
   openTransactionCount(): number {
-    return [...this.sessions].filter((session) => session.transactionOpen).length;
+    return [...this.sessions].filter((session) => session.transactionOpen && !session.readOnly).length;
   }
 
   async listSchemas(): Promise<string[]> {
@@ -90,6 +105,17 @@ export class SqliteClient implements DatabaseClient {
       ),
     );
     return rows.map(([name, type]) => ({ schema, name: String(name), type: type === 'view' ? 'view' : 'table' }));
+  }
+
+  async listTree(): Promise<SchemaNode[]> {
+    const tree: SchemaNode[] = [];
+    for (const name of await this.listSchemas()) {
+      const objects = await this.listObjects(name);
+      if (objects.length > 0) {
+        tree.push({ name, objects });
+      }
+    }
+    return tree;
   }
 
   async listColumns(schema: string): Promise<Array<{ table: string; column: string; dataType: string }>> {
@@ -165,17 +191,24 @@ export class SqliteClient implements DatabaseClient {
     });
   }
 
-  queryTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<TableQueryResult> {
+  queryTableRows(
+    query: TableQuery,
+    objectType: 'table' | 'view',
+    signal?: AbortSignal,
+  ): Promise<TableQueryResult> {
     return this.exclusive(async () => {
+      if (signal?.aborted) {
+        throw new QueryCancelledError();
+      }
       const info = await this.loadTableInfo(query.schema, query.table, objectType);
-      const expressions = info.columns.map((column) => quoteIdentifier('sqlite', column.name));
+      const expressions = info.columns.map((column) => columnSql('sqlite', info.name, column.name));
       const byRowId = info.writableKey.kind === 'rowid';
       if (byRowId) {
         expressions.push(info.writableKey.columns[0]);
       }
       const page = normalizePage(query);
-      const { sql, params } = buildTableSelect('sqlite', info, query, { expressions, page });
-      const rows = await this.host.rows(sql, params);
+      const { sql, params } = buildTableSelect('sqlite', info, query, { expressions, page, readOnly: this.readOnly });
+      const rows = await this.cancellableRows(sql, params, signal);
       return {
         info,
         rows: rows.map((row) => toRowData(info, row, byRowId ? row[info.columns.length] : undefined)),
@@ -184,53 +217,101 @@ export class SqliteClient implements DatabaseClient {
     });
   }
 
-  async countTableRows(query: TableQuery, objectType: 'table' | 'view'): Promise<number | undefined> {
-    const info = await this.getTableInfo(query.schema, query.table, objectType);
-    const { sql, params } = buildTableSelect('sqlite', info, { filters: query.filters, where: query.where }, {
-      expressions: ['COUNT(*)'],
-    });
-
-    // Its own process: counting scans the table, which must not hold up paging
-    // and has to be stoppable.
-    const host = await SqliteProcess.open(this.filePath, true);
-    const timedOut = new Error('Counting took too long.');
-    const timer = setTimeout(() => host.close(timedOut), COUNT_TIMEOUT_MS);
+  async countTableRows(
+    query: TableQuery,
+    objectType: 'table' | 'view',
+    signal?: AbortSignal,
+  ): Promise<number | undefined> {
+    if (signal?.aborted) {
+      throw new QueryCancelledError();
+    }
+    let host: SqliteProcess | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let stopped: Error | undefined;
+    const stop = () => {
+      stopped = new Error('Counting was stopped.');
+      void host?.close(stopped);
+    };
+    this.counts.add(stop);
+    signal?.addEventListener('abort', stop, { once: true });
     try {
+      const info = await this.getTableInfo(query.schema, query.table, objectType);
+      const { sql, params } = buildTableSelect('sqlite', info, { filters: query.filters, where: query.where }, {
+        expressions: ['COUNT(*)'],
+        readOnly: this.readOnly,
+      });
+      // Its own process: counting scans the table, which must not hold up paging
+      // and has to be stoppable.
+      host = await SqliteProcess.open(this.filePath, true);
+      if (stopped) {
+        throw stopped;
+      }
+      timer = setTimeout(stop, COUNT_TIMEOUT_MS);
       const rows = await host.rows(sql, params);
       return Number(rows[0][0]);
     } catch (error) {
-      if (error === timedOut) {
+      if (signal?.aborted) {
+        throw new QueryCancelledError();
+      }
+      if (stopped) {
         return undefined;
       }
       throw error;
     } finally {
       clearTimeout(timer);
-      host.close(new Error('Done.'));
+      signal?.removeEventListener('abort', stop);
+      this.counts.delete(stop);
+      void host?.close(new Error('Done.'));
     }
   }
 
   insertRow(request: InsertRowRequest): Promise<void> {
-    return this.exclusive(async () => {
-      const info = await this.loadTableInfo(request.schema, request.table, 'table');
-      assertWritable(info);
-      await sqliteExecutor(this.host).execute(buildInsert('sqlite', info, request));
+    return this.write(request, async (info) => {
+      const insert = buildInsert('sqlite', info, request);
+      const missing = info.columns.find(({ name, isPrimaryKey, isRowId, defaultValue }) => {
+        const filledIn = Object.hasOwn(request.values, name) ? request.values[name] !== null : defaultValue !== undefined;
+        return isPrimaryKey && !isRowId && !filledIn;
+      });
+      if (!missing) {
+        await sqliteExecutor(this.host).execute(insert);
+        return;
+      }
+      // Except for a few cases, SQLite accepts rows without a primary key, and
+      // nothing could address them afterwards, unless a trigger fills it in.
+      await sqliteTransaction(this.host, async (executor) => {
+        if (missing.nullable && info.rowId) {
+          await executor.execute(insert);
+          if (!(await this.lacksKey(info, info.rowId))) {
+            return;
+          }
+        }
+        throw new Error(`Enter a value for "${missing.name}". SQLite does not assign one for this primary key.`);
+      });
     });
+  }
+
+  /** Whether the row inserted last has no value for a column of the primary key. */
+  private async lacksKey(info: TableInfo, rowId: string): Promise<boolean> {
+    const isNull = info.columns
+      .filter(({ isPrimaryKey }) => isPrimaryKey)
+      .map(({ name }) => `${columnSql('sqlite', info.name, name)} IS NULL`);
+    const rows = await this.host.rows(
+      `SELECT 1 FROM ${quoteQualifiedIdentifier('sqlite', info.schema, info.name)}
+       WHERE ${columnSql('sqlite', info.name, rowId)} = last_insert_rowid() AND (${isNull.join(' OR ')})`,
+    );
+    return rows.length > 0;
   }
 
   updateRows(request: UpdateRowsRequest): Promise<void> {
-    return this.exclusive(async () => {
-      const info = await this.loadTableInfo(request.schema, request.table, 'table');
-      assertWritable(info);
-      await sqliteTransaction(this.host, (executor) => writeUpdates(executor, info, request.updates));
-    });
+    return this.write(request, (info) =>
+      sqliteTransaction(this.host, (executor) => writeUpdates(executor, info, request.updates)),
+    );
   }
 
   deleteRows(request: DeleteRowsRequest): Promise<void> {
-    return this.exclusive(async () => {
-      const info = await this.loadTableInfo(request.schema, request.table, 'table');
-      assertWritable(info);
-      await sqliteTransaction(this.host, (executor) => writeDeletes(executor, info, request.keys));
-    });
+    return this.write(request, (info) =>
+      sqliteTransaction(this.host, (executor) => writeDeletes(executor, info, request.keys, request.shown)),
+    );
   }
 
   async getDdl(schema: string, objectName: string): Promise<string> {
@@ -246,13 +327,19 @@ export class SqliteClient implements DatabaseClient {
     if (rows.length === 0) {
       throw new Error('DDL could not be loaded.');
     }
-    return rows.map((row) => `${String(row[0])};`).join('\n\n');
+    // A definition can end in a comment, which would take in a semicolon on its line.
+    return rows.map(([sql]) => `${String(sql)}${String(sql).includes('--') ? '\n' : ''};`).join('\n\n');
   }
 
-  private async loadTableInfo(schema: string, name: string, objectType: 'table' | 'view'): Promise<TableInfo> {
+  private async loadTableInfo(
+    schema: string,
+    name: string,
+    objectType: 'table' | 'view',
+    host = this.host,
+  ): Promise<TableInfo> {
     const pragma = (pragmaName: string, argument: string) =>
-      this.host.rows(
-        `PRAGMA ${quoteIdentifier('sqlite', schema)}.${pragmaName}(${sqlLiteral(argument, 'sqlite')})`,
+      host.rows(
+        `PRAGMA ${quoteIdentifier('sqlite', schema)}.${pragmaName}(${quoteIdentifier('sqlite', argument)})`,
       );
 
     const columnRows = (await pragma('table_xinfo', name))
@@ -274,22 +361,30 @@ export class SqliteClient implements DatabaseClient {
       .sort((a, b) => a.primaryKey - b.primaryKey)
       .map((column) => column.name);
 
+    const indexRows = await host.rows(
+      `SELECT i.seq, i."unique", i.origin, i.partial, c.name
+       FROM pragma_index_list(?1, ?2) i JOIN pragma_index_xinfo(i.name, ?2) c
+       WHERE c.key = 1 ORDER BY i.seq, c.seqno`,
+      [name, schema],
+    );
+    // Every primary key has an index of its own, except the one that is the rowid.
+    const isRowId = objectType === 'table' && primary.length === 1 && !indexRows.some((row) => row[2] === 'pk');
     const unique: UniqueIndexCandidate[] = [];
-    for (const [, indexName, isUnique, , partial] of await pragma('index_list', name)) {
+    for (const position of new Set(indexRows.map((row) => row[0]))) {
+      const parts = indexRows.filter((row) => row[0] === position);
+      const [, isUnique, , partial] = parts[0];
       if (isUnique !== 1 || partial === 1) {
         continue;
       }
       // An expression part has no column name; it stays in as null.
-      const columns = (await pragma('index_info', String(indexName))).map((row) =>
-        row[2] === null ? null : String(row[2]),
-      );
+      const columns = parts.map((row) => (row[4] === null ? null : String(row[4])));
       const nullable = columns.some((column) => !columnRows.find((row) => row.name === column)?.notNull);
       unique.push({ columns, nullable });
     }
 
     const [tableRow] = await pragma('table_list', name);
     const withoutRowId = tableRow?.[4] === 1;
-    const [master] = await this.host.rows(
+    const [master] = await host.rows(
       `SELECT sql FROM ${quoteIdentifier('sqlite', schema)}.sqlite_master WHERE type = ? AND name = ?`,
       [objectType, name],
     );
@@ -308,16 +403,19 @@ export class SqliteClient implements DatabaseClient {
       isGenerated: column.hidden > HIDDEN_VIRTUAL_TABLE_COLUMN,
       isBinary: baseType(column.type) === 'blob',
       isEditable: true,
+      ...(isRowId && column.primaryKey > 0 ? { isRowId } : {}),
       ...(column.defaultValue === null ? {} : { defaultValue: String(column.defaultValue) }),
     }));
 
+    const rowId =
+      objectType === 'view' || withoutRowId ? undefined : rowIdAlias(columns.map((column) => column.name));
     const writableKey =
       objectType === 'view'
         ? { kind: 'none' as const, columns: [], reason: 'Views are read-only in this extension.' }
         : chooseWritableKey({
             primaryKeyColumns: primary,
             uniqueIndexCandidates: unique,
-            rowIdColumn: withoutRowId ? undefined : rowIdAlias(columns.map((column) => column.name)),
+            rowIdColumn: rowId,
           });
 
     const readOnlyReason =
@@ -335,6 +433,7 @@ export class SqliteClient implements DatabaseClient {
       objectType,
       columns,
       writableKey,
+      rowId,
       readOnly: readOnlyReason !== undefined,
       readOnlyReason,
     };
@@ -346,6 +445,67 @@ export class SqliteClient implements DatabaseClient {
       [table, schema],
     );
     return rows.map((row) => String(row[0]));
+  }
+
+  /** Read rows, unless `signal` says that nobody waits for them any more. */
+  private async cancellableRows(sql: string, params: RawValue[], signal?: AbortSignal): Promise<RawValue[][]> {
+    const { host } = this;
+    let timer: NodeJS.Timeout | undefined;
+    // A running query only ends with its process. There is no transaction to
+    // lose here: this is the only thing that runs.
+    const stop = () => {
+      timer = setTimeout(() => {
+        this.restarting = true;
+        void host.close(new QueryCancelledError());
+      }, CANCEL_GRACE_MS);
+    };
+    signal?.addEventListener('abort', stop, { once: true });
+    try {
+      const rows = await host.rows(sql, params);
+      if (signal?.aborted) {
+        throw new QueryCancelledError();
+      }
+      return rows;
+    } finally {
+      signal?.removeEventListener('abort', stop);
+      clearTimeout(timer);
+      if (this.restarting) {
+        await this.restart();
+      }
+    }
+  }
+
+  private async restart(): Promise<void> {
+    try {
+      this.host = await SqliteProcess.open(this.filePath, this.readOnly);
+      if (this.disposed) {
+        void this.host.close(new Error('The connection was closed.'));
+      }
+    } catch {
+      // Then this client is not alive any more, and whoever needs it next opens another one.
+    } finally {
+      this.restarting = false;
+    }
+  }
+
+  private write(
+    { schema, table }: { schema: string; table: string },
+    work: (info: TableInfo) => Promise<unknown>,
+  ): Promise<void> {
+    // A count holds a read lock for as long as it runs, and nothing can be
+    // committed meanwhile.
+    this.stopCounts();
+    return this.exclusive(async () => {
+      const info = await this.loadTableInfo(schema, table, 'table');
+      assertWritable(info);
+      await work(info);
+    });
+  }
+
+  private stopCounts(): void {
+    for (const stop of this.counts) {
+      stop();
+    }
   }
 
   /** One operation at a time: they share a connection, and some span a transaction. */

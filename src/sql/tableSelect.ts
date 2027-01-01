@@ -1,35 +1,43 @@
 import { RawValue, TableInfo, TableQuery } from '../types';
-import { SqlDialect, quoteIdentifier, quoteQualifiedIdentifier } from './identifier';
+import { selectedColumn } from './columnValues';
+import { SqlDialect, quoteQualifiedIdentifier } from './identifier';
 import { buildFilterClause, buildOrderByClause } from './queryFragments';
+import { isReadOnlyStatement } from './statements';
 
 type View = Pick<TableQuery, 'sort' | 'filters' | 'where'>;
 
 /**
  * SELECT for a table view. `expressions` replaces the default column list;
- * without `page` every matching row is returned.
+ * without `page` every matching row is returned. On a `readOnly` connection the
+ * WHERE that was typed is checked: it can end the condition and go on with
+ * `INTO OUTFILE`, which the server does not count as a change.
  */
 export function buildTableSelect(
   dialect: SqlDialect,
   info: TableInfo,
   view: View,
-  options: { expressions?: string[]; page?: { page: number; pageSize: number } } = {},
+  options: { readOnly: boolean; expressions?: string[]; page?: { page: number; pageSize: number } },
 ): { sql: string; params: RawValue[] } {
-  const allowedColumns = new Set(info.columns.map((column) => column.name));
-  const where = buildFilterClause(dialect, view, allowedColumns);
+  const where = buildFilterClause(dialect, view, info);
   const expressions =
-    options.expressions ?? info.columns.map((column) => quoteIdentifier(dialect, column.name));
+    options.expressions ?? info.columns.map((column) => selectedColumn(dialect, info.name, column.name));
 
   const parts = [
     `SELECT ${expressions.join(', ')}`,
     `FROM ${quoteQualifiedIdentifier(dialect, info.schema, info.name)}`,
     where.sql,
-    buildOrderByClause(dialect, view.sort, allowedColumns),
+    // Only pages have to fit together.
+    buildOrderByClause(dialect, view.sort ?? [], info, options.page && view),
   ];
   if (options.page) {
     const { page, pageSize } = options.page;
     parts.push(`LIMIT ${pageSize} OFFSET ${page * pageSize}`);
   }
-  return { sql: parts.filter(Boolean).join(' '), params: where.params };
+  const sql = parts.filter(Boolean).join(' ');
+  if (options.readOnly && view.where?.trim() && !isReadOnlyStatement(sql, dialect)) {
+    throw new Error('This WHERE does more than read, which is not possible here.');
+  }
+  return { sql, params: where.params };
 }
 
 /** Page numbers come from the webview; make sure they are usable in SQL. */

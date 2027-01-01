@@ -1,6 +1,6 @@
 import { SqlDialect } from './identifier';
 import { Token, identifierName, isWord, tokenize } from './lexer';
-import { splitStatements } from './statements';
+import { splitStatements, usedDatabase } from './statements';
 
 export interface TableReference {
   schema?: string;
@@ -15,10 +15,14 @@ export interface CompletionContext {
   expectsTable: boolean;
   /** Tables the statement mentions anywhere, including after the cursor. */
   tables: TableReference[];
+  /** The database that a `USE` above the statement chooses. */
+  database?: string;
 }
 
 const BEFORE_TABLE = ['FROM', 'JOIN', 'STRAIGHT_JOIN', 'INTO', 'UPDATE', 'TABLE', 'DESCRIBE', 'DESC', 'TRUNCATE'];
 const INTRODUCES_TABLE = ['FROM', 'JOIN', 'STRAIGHT_JOIN', 'INTO', 'UPDATE'];
+/** Functions with a FROM of their own, as in `EXTRACT(YEAR FROM created)`. */
+const TAKES_FROM = ['EXTRACT', 'MID', 'SUBSTR', 'SUBSTRING', 'TRIM'];
 /** Words that can follow a table name and are not its alias. */
 const NOT_AN_ALIAS = [
   'WHERE', 'ON', 'USING', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'NATURAL', 'STRAIGHT_JOIN', 'GROUP',
@@ -32,7 +36,8 @@ export function completionContext(
   offset: number,
   dialect: SqlDialect,
 ): CompletionContext | undefined {
-  const current = splitStatements(script, dialect).findLast(({ start }) => start <= offset);
+  const above = splitStatements(script, dialect).filter(({ start }) => start <= offset);
+  const current = above.at(-1);
   // Past the end but not past a delimiter, `SELECT * FROM |` is still going on.
   const inside = current && (offset <= current.end || script.slice(current.end, offset).trim() === '');
   const start = inside ? current.start : offset;
@@ -59,13 +64,19 @@ export function completionContext(
     before.splice(-2);
   }
 
-  return { qualifier, expectsTable: expectsTable(before), tables: tableReferences(tokens) };
+  const databases = above.flatMap(({ sql, end }) => (end < offset && usedDatabase(sql, dialect)) || []);
+  return {
+    qualifier,
+    expectsTable: expectsTable(before),
+    tables: tableReferences(tokens),
+    database: databases.at(-1),
+  };
 }
 
 export function tableReferences(tokens: Token[]): TableReference[] {
   const references: TableReference[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
-    if (!isWord(tokens[index], ...INTRODUCES_TABLE)) {
+    if (!isWord(tokens[index], ...INTRODUCES_TABLE) || meansSomethingElse(tokens, index)) {
       continue;
     }
     const isList = isWord(tokens[index], 'FROM', 'UPDATE');
@@ -84,6 +95,30 @@ export function tableReferences(tokens: Token[]): TableReference[] {
     }
   }
   return references;
+}
+
+/** `ON DUPLICATE KEY UPDATE`, `FOR UPDATE`, and the FROM of a function. */
+function meansSomethingElse(tokens: Token[], index: number): boolean {
+  if (isWord(tokens[index], 'UPDATE')) {
+    return isWord(tokens[index - 1], 'KEY', 'FOR');
+  }
+  return isWord(tokens[index], 'FROM') && isWord(calledAround(tokens, index), ...TAKES_FROM);
+}
+
+/** The word before the parenthesis that is open at `index`. */
+function calledAround(tokens: Token[], index: number): Token | undefined {
+  let depth = 0;
+  for (let at = index - 1; at > 0; at -= 1) {
+    if (tokens[at].text === ')') {
+      depth += 1;
+    } else if (tokens[at].text === '(') {
+      if (depth === 0) {
+        return tokens[at - 1];
+      }
+      depth -= 1;
+    }
+  }
+  return undefined;
 }
 
 function readReference(tokens: Token[], start: number): { reference: TableReference; next: number } | undefined {
@@ -110,7 +145,7 @@ function expectsTable(before: Token[]): boolean {
   const last = before[before.length - 1];
   if (isWord(last, ...BEFORE_TABLE)) {
     // `ORDER BY x DESC` is a direction, not DESCRIBE.
-    return !isWord(last, 'DESC') || before.length === 1;
+    return (!isWord(last, 'DESC') || before.length === 1) && !meansSomethingElse(before, before.length - 1);
   }
   if (last?.text !== ',') {
     return false;

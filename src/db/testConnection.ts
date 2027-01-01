@@ -1,6 +1,8 @@
-import * as mysql from 'mysql2/promise';
+import type * as mysql from 'mysql2/promise';
 import { HostTrust } from '../ssh/hostTrust';
-import { SshTunnel, openSshTunnel } from '../ssh/tunnel';
+import type { SshTunnel } from '../ssh/tunnel';
+import { normalizeConnectionInput } from '../state/connectionInput';
+import type { ConnectionStore } from '../state/connectionStore';
 import { ConnectionInput } from '../types';
 import { toUserError } from '../userError';
 import { MySqlTarget, buildMySqlConnectionOptions } from './mysqlOptions';
@@ -12,28 +14,35 @@ export interface TestConnectionResult {
 }
 
 /**
- * Try to connect with (possibly unsaved) form values and report the outcome.
- * The resolver callbacks supply saved secrets when the user is editing a
- * connection and left the password/passphrase fields blank ("keep existing").
+ * Try to connect the way saving these form values would, and report the
+ * outcome. A password field left empty keeps the stored one when a connection
+ * is edited, unless it was entered for another server.
  */
 export async function testConnection(
-  input: ConnectionInput,
+  form: ConnectionInput,
   hostTrust: HostTrust,
-  resolveStoredPassword: () => Promise<string | undefined>,
-  resolveStoredSshSecret: () => Promise<string | undefined>,
+  secrets: Pick<ConnectionStore, 'getMySqlPassword' | 'getSshSecret'>,
 ): Promise<TestConnectionResult> {
   try {
+    // A name is all that may still be missing: connecting does not need it.
+    const input = normalizeConnectionInput({ ...form, name: form.name.trim() || 'Test' }, form.id ? 'edit' : 'add');
     if (input.type === 'sqlite') {
-      const version = await testSqlite(input.filePath.trim());
+      const version = await testSqlite(input.filePath);
       return { ok: true, message: `Connected — SQLite ${version}.` };
     }
 
-    const password = input.password || (input.id ? await resolveStoredPassword() : undefined);
+    const password =
+      input.password ||
+      (input.id && !input.clearPassword ? await secrets.getMySqlPassword(input.id, input) : undefined);
     let tunnel: SshTunnel | undefined;
     let target: MySqlTarget = input;
 
     if (input.sshTunnel?.enabled) {
-      const sshSecret = input.sshPassword || (input.id ? await resolveStoredSshSecret() : undefined);
+      const sshSecret =
+        input.sshPassword ||
+        (input.id && !input.clearSshPassword ? await secrets.getSshSecret(input.id, input.sshTunnel) : undefined);
+      // Loaded on first use, because the drivers take long to load.
+      const { openSshTunnel } = require('../ssh/tunnel') as typeof import('../ssh/tunnel');
       tunnel = await openSshTunnel(input.sshTunnel, input.host, input.port, sshSecret, hostTrust);
       target = { ...input, host: '127.0.0.1', port: tunnel.localPort, tunnelledHost: input.host };
     }
@@ -44,6 +53,8 @@ export async function testConnection(
         ok: true,
         message: `Connected — MySQL server ${version}${tunnel ? ' (via SSH tunnel)' : ''}.`,
       };
+    } catch (error) {
+      throw tunnel?.failure() ?? error;
     } finally {
       await tunnel?.dispose();
     }
@@ -53,7 +64,8 @@ export async function testConnection(
 }
 
 async function testMySql(input: MySqlTarget, password: string | undefined): Promise<string> {
-  const connection = await mysql.createConnection({
+  const { createConnection } = require('mysql2/promise') as typeof mysql;
+  const connection = await createConnection({
     ...buildMySqlConnectionOptions(input, password),
     connectTimeout: 8000,
   });

@@ -5,17 +5,17 @@
  */
 
 .tabulator {
+  --grid-header: color-mix(in srgb, var(--vscode-foreground) 6%, var(--vscode-editor-background));
   background: var(--vscode-editor-background);
   color: var(--vscode-foreground);
   border: 1px solid var(--panel-border, var(--vscode-panel-border));
-  border-radius: 6px;
-  font-family: var(--vscode-font-family);
-  font-size: 12px;
+  border-radius: var(--radius);
+  font-size: inherit;
 }
 
 /* Header */
 .tabulator .tabulator-header {
-  background: color-mix(in srgb, var(--vscode-editor-background) 80%, var(--vscode-foreground) 6%);
+  background: var(--grid-header);
   color: var(--vscode-foreground);
   border-bottom: 1px solid var(--vscode-panel-border);
   font-weight: 600;
@@ -26,16 +26,64 @@
   border-right: 1px solid color-mix(in srgb, var(--vscode-panel-border) 55%, transparent);
 }
 
+/* Opaque, because the other headers scroll by underneath. */
 .tabulator .tabulator-header .tabulator-col.tabulator-frozen {
-  background: color-mix(in srgb, var(--vscode-editor-background) 80%, var(--vscode-foreground) 6%);
+  background: var(--grid-header);
 }
 
-.tabulator .tabulator-header .tabulator-col-content {
-  padding: 6px 8px;
+.tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+  padding: 4px 8px;
 }
 
-.tabulator .tabulator-col .tabulator-col-title {
+.tabulator .tabulator-header .tabulator-col.tabulator-sortable.tabulator-col-sorter-element:hover {
+  background-color: var(--vscode-list-hoverBackground);
+}
+
+.tabulator .tabulator-header .tabulator-col .tabulator-col-title {
+  display: flex;
+  align-items: center;
   cursor: pointer;
+}
+
+.tabulator .tabulator-header .tabulator-col .tabulator-col-title[style*='right'] {
+  justify-content: flex-end;
+}
+
+/* A long name gives way to its flags and the sort arrow. */
+.dbx-col-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dbx-col-title > * {
+  flex: none;
+}
+
+.dbx-col-title > .dbx-col-name {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The menu button takes no room, so a name stays in line with its values. */
+.tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-header-popup-button {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  background: var(--grid-header);
+  opacity: 0;
+}
+
+.tabulator .tabulator-header .tabulator-col .tabulator-col-title[style*='right'] .tabulator-header-popup-button {
+  inset: 0 auto 0 0;
+}
+
+.tabulator .tabulator-header .tabulator-col:is(:hover, :focus-within) .tabulator-header-popup-button {
+  opacity: 1;
 }
 
 .dbx-col-flag {
@@ -53,17 +101,29 @@
 
 .dbx-sort-order {
   font-size: 9px;
+  /* Or the raised digit would push the name down. */
+  line-height: 0;
   vertical-align: super;
   margin-left: 1px;
-  opacity: 0.85;
 }
 
 /* Rows & cells */
 .tabulator .tabulator-tableholder {
   background: var(--vscode-editor-background);
+  /* Rows are drawn where they belong, so the browser must not make up for the ones that go. */
+  overflow-anchor: none;
+}
+
+/* Tabulator takes the ring away. */
+.tabulator .tabulator-tableholder:focus-visible,
+.tabulator-row .tabulator-cell:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
 }
 
 .tabulator-row {
+  /* What EqualRows counts on: a cell and the line below it, however thin zooming makes that. */
+  height: 29px;
   background: var(--vscode-editor-background);
   color: var(--vscode-foreground);
   border-bottom: 1px solid color-mix(in srgb, var(--vscode-panel-border) 45%, transparent);
@@ -94,6 +154,8 @@
      (Tabulator's default inline-block leaves it top-aligned). */
   display: inline-flex;
   align-items: center;
+  vertical-align: top;
+  height: 28px;
   padding: 4px 8px;
   border-right: 1px solid color-mix(in srgb, var(--vscode-panel-border) 35%, transparent);
   white-space: nowrap;
@@ -118,19 +180,20 @@
   align-items: center;
 }
 
-.tabulator .tabulator-frozen.tabulator-frozen-left {
+.tabulator .tabulator-header .tabulator-frozen.tabulator-frozen-left,
+.tabulator-row .tabulator-cell.tabulator-frozen.tabulator-frozen-left {
   border-right: 1px solid var(--vscode-panel-border);
 }
 
 /* Edited (pending) cell */
 .tabulator-row .tabulator-cell.dbx-cell-edited {
-  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 28%, transparent);
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 28%, var(--vscode-editor-background));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 60%, transparent);
 }
 
 /* Edited here and, meanwhile, by someone else */
 .tabulator-row .tabulator-cell.dbx-cell-conflict {
-  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 28%, transparent);
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 28%, var(--vscode-editor-background));
   box-shadow: inset 0 0 0 1px var(--vscode-errorForeground, #f14c4c);
 }
 
@@ -150,21 +213,11 @@
 }
 
 .dbx-fk-link {
-  min-width: 0;
-  min-height: 0;
-  padding: 1px;
-  background: transparent;
   color: var(--vscode-textLink-foreground, var(--vscode-focusBorder));
-  opacity: 0.45;
 }
 
-.dbx-fk-link .codicon {
+.dbx-fk-link .codicon[class*='codicon-'] {
   font-size: 13px;
-}
-
-.dbx-fk-link:hover,
-.tabulator-row:hover .dbx-fk-link {
-  opacity: 1;
 }
 
 /* NULL marker */
@@ -204,17 +257,11 @@
   width: 100%;
   height: 100%;
   padding: 4px 8px;
-  font-family: var(--vscode-font-family);
-  font-size: 12px;
+  font: inherit;
 }
 
-/* Row-selection checkbox column */
-.tabulator .dbx-select-col {
-  background: color-mix(in srgb, var(--vscode-editor-background) 92%, transparent);
-}
-
-/* Center the selection checkboxes both ways — in body cells and in the
-   select-all header cell (cssClass lands on both). */
+/* Row-selection checkbox column. Center the checkboxes both ways — in body
+   cells and in the select-all header cell (cssClass lands on both). */
 .tabulator-row .tabulator-cell.dbx-select-col {
   justify-content: center;
   padding: 0;
@@ -231,8 +278,6 @@
 .tabulator input[type='checkbox'] {
   width: 14px;
   height: 14px;
-  margin: 0;
-  accent-color: var(--vscode-button-background, #2b8f78);
 }
 
 /* Header dropdown menu */
@@ -240,23 +285,36 @@
   background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
   color: var(--vscode-menu-foreground, var(--vscode-foreground));
   border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border));
-  border-radius: 6px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  border-radius: var(--radius);
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+  font-size: inherit;
 }
 
-.tabulator-menu .tabulator-menu-item:hover {
-  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground));
-  color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground));
+.tabulator-menu .tabulator-menu-item:not(.tabulator-menu-item-disabled):is(:hover, :focus-visible) {
+  background: var(--vscode-menu-selectionBackground);
+  color: var(--vscode-menu-selectionForeground, var(--vscode-menu-foreground));
+  outline: 1px solid var(--vscode-menu-selectionBorder, transparent);
+  outline-offset: -1px;
+}
+
+.tabulator-menu .tabulator-menu-separator {
+  border-top-color: var(--vscode-menu-separatorBackground, var(--vscode-panel-border));
 }
 
 /* Placeholder (empty result) */
-.tabulator .tabulator-placeholder .tabulator-placeholder-contents {
+.tabulator .tabulator-tableholder .tabulator-placeholder .tabulator-placeholder-contents {
   color: var(--vscode-descriptionForeground);
+  font-size: inherit;
+  font-weight: 400;
 }
 
 /* Column resize / move helpers */
 .tabulator .tabulator-col-resize-handle {
   opacity: 0;
+}
+
+.tabulator-row .tabulator-col-resize-handle {
+  height: 28px;
 }
 
 .tabulator .tabulator-header .tabulator-col.tabulator-moving {
@@ -266,4 +324,14 @@
 /* An arrow on every column reads as if all of them were sorted. */
 .tabulator .tabulator-header .tabulator-col.tabulator-sortable[aria-sort='none']:not(:hover) .tabulator-col-sorter {
   visibility: hidden;
+}
+
+/* Beside a right-aligned name the arrow goes to the left, so the name stays in line with its numbers. */
+.tabulator .tabulator-header .tabulator-col.tabulator-sortable .tabulator-col-title[style*='right'] {
+  padding: 0 0 0 25px;
+}
+
+.tabulator .tabulator-header .tabulator-col .tabulator-col-title[style*='right'] + .tabulator-col-sorter {
+  right: auto;
+  left: 4px;
 }

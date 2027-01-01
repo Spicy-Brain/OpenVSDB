@@ -1,17 +1,24 @@
-import { TabulatorFull as Tabulator } from 'tabulator-tables';
 import '@vscode/codicons/dist/codicon.css';
 import 'tabulator-tables/dist/css/tabulator.min.css';
 import './tabulator-vscode.css';
+import { uniqueColumnNames } from '../src/export/extractors';
+import { addGridKeys } from './gridKeyboard.js';
+import { COLUMN_DEFAULTS, GRID_OPTIONS, redrawOnResize, Tabulator } from './gridLayout.js';
+import { replaceRows } from './gridRows.js';
+import { compareNumbers } from './numbers';
 import { createPreviewDialog } from './previewDialog.js';
 import {
   applyEnvironment,
   cellEditor,
   connectToHost,
   copyText,
+  createFocusKeeper,
   createStatusBar,
   createValueViewer,
   displayText,
+  finishEditing,
   renderValue,
+  whenReleased,
 } from './shared.js';
 import { isTextColumn, scalarEquals } from './valueParsing';
 
@@ -31,25 +38,27 @@ import { isTextColumn, scalarEquals } from './valueParsing';
   const app = document.getElementById('app');
   app.innerHTML = `
     <div class="root queryRoot" id="queryRoot">
+      <div id="envStrip" class="envStrip" hidden></div>
       <div class="toolbar">
         <div class="toolbarTitle">
-          <h1><span id="queryTitle">Results</span> <span id="envBadge" class="envBadge" hidden></span></h1>
+          <h1 id="queryTitle">Results</h1>
           <div id="queryMeta" class="muted"></div>
         </div>
         <div class="inlineButtons">
           <label class="rowLimit">Row limit <select id="rowLimit" class="compactSelect"></select></label>
-          <button id="btnShowSource" class="secondary hasIcon"><i class="codicon codicon-go-to-file" aria-hidden="true"></i>SQL</button>
-          <button id="btnRunAgain" class="secondary hasIcon" disabled><i class="codicon codicon-refresh" aria-hidden="true"></i>Run again</button>
-          <button id="btnCancel" class="danger hasIcon" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i>Cancel</button>
+          <button id="btnShowSource" class="secondary"><i class="codicon codicon-go-to-file" aria-hidden="true"></i>Show SQL</button>
+          <button id="btnRunAgain" class="secondary" disabled><i class="codicon codicon-refresh" aria-hidden="true"></i>Run again</button>
+          <button id="btnCancel" class="danger" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i>Cancel</button>
         </div>
       </div>
 
       <div id="transactionBar" class="editBar transactionBar" hidden>
         <i class="codicon codicon-warning" aria-hidden="true"></i>
         <span>A transaction is open. Its changes are not saved until you commit.</span>
-        <span class="spacer"></span>
-        <button id="btnRollback" class="secondary">Roll back</button>
-        <button id="btnCommit">Commit</button>
+        <div class="barButtons">
+          <button id="btnRollback" class="secondary">Roll back</button>
+          <button id="btnCommit">Commit</button>
+        </div>
       </div>
 
       <div id="queryResults" class="queryResults"></div>
@@ -63,7 +72,8 @@ import { isTextColumn, scalarEquals } from './valueParsing';
   const showStatus = createStatusBar(elements.statusBar);
   const confirmPreview = createPreviewDialog();
   const viewValue = createValueViewer(showStatus);
-  const sendRequest = connectToHost(handleEvent);
+  const keepFocus = createFocusKeeper(app);
+  const { vscode, sendRequest } = connectToHost(handleEvent);
 
   elements.btnRunAgain.addEventListener('click', () => sendRequest('runAgain'));
   elements.btnCancel.addEventListener('click', () => {
@@ -100,14 +110,14 @@ import { isTextColumn, scalarEquals } from './valueParsing';
         if (message.runId !== state.runId) {
           break;
         }
-        state.sections[message.resultIndex]?.applied(message.rows);
+        state.sections[message.resultIndex]?.applied(message.rows, message.requestId);
         showStatus(
           state.console?.transactionOpen ? 'Changes applied. Commit the transaction to save them.' : 'Changes applied.',
         );
         break;
 
       case 'operationCancelled':
-        state.sections.forEach((section) => section?.release());
+        state.sections.forEach((section) => section?.release(message.requestId));
         break;
 
       case 'info':
@@ -116,7 +126,7 @@ import { isTextColumn, scalarEquals } from './valueParsing';
 
       case 'error':
         // Staged edits stay, so the problem can be fixed and submitted again.
-        state.sections.forEach((section) => section?.release());
+        state.sections.forEach((section) => section?.release(message.requestId));
         showStatus(message.message, true);
         if (message.details) {
           console.error(message.details);
@@ -126,6 +136,7 @@ import { isTextColumn, scalarEquals } from './valueParsing';
       default:
         break;
     }
+    keepFocus();
   }
 
   // --- console -------------------------------------------------------------
@@ -143,7 +154,7 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     ]
       .filter(Boolean)
       .join(' · ');
-    applyEnvironment(elements.queryRoot, elements.envBadge, next.environment);
+    applyEnvironment(elements.queryRoot, elements.envStrip, next.environment);
 
     const limits = [...new Set([...ROW_LIMITS, next.rowLimit])].sort((a, b) => a - b);
     elements.rowLimit.replaceChildren(...limits.map((limit) => new Option(limit.toLocaleString(), String(limit))));
@@ -155,10 +166,12 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     elements.btnRunAgain.disabled = next.running;
     elements.btnCancel.hidden = !next.running;
     elements.queryResults.setAttribute('aria-busy', String(next.running));
+    state.sections.forEach((section) => section?.renderButtons());
 
     if (next.running && !wasRunning) {
       elements.btnCancel.disabled = false;
       state.startedAt = Date.now();
+      showStatus('');
       window.clearInterval(ticking);
       ticking = window.setInterval(showElapsed, 500);
     } else if (!next.running) {
@@ -169,8 +182,16 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     }
   }
 
+  // Screen readers announce the status; not every second of it.
+  const elapsed = create('span');
+  elapsed.setAttribute('aria-hidden', 'true');
+
   function showElapsed() {
-    showStatus(`Running… ${Math.floor((Date.now() - state.startedAt) / 1000)}s`);
+    elapsed.textContent = ` ${Math.floor((Date.now() - state.startedAt) / 1000)}s`;
+    if (!elements.statusBar.textContent) {
+      showStatus('Running…', false, true);
+      elements.statusBar.append(elapsed);
+    }
   }
 
   // --- results -------------------------------------------------------------
@@ -191,10 +212,22 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     // One result gets the whole panel; several share it.
     elements.queryResults.classList.toggle('single', results.length === 1 && !error);
     elements.queryResults.scrollTop = 0;
+    editsChanged();
     if (!error) {
       const total = results.reduce((sum, result) => sum + result.durationMs, 0);
       showStatus(`Done in ${formatDuration(total)}.`);
     }
+  }
+
+  /**
+   * The host asks before a run would replace edits. They are also kept with the
+   * page, which starts anew when its tab moves to another window.
+   */
+  function editsChanged() {
+    const staged = state.sections.map((section) => section?.payload() ?? []);
+    const count = staged.flat().reduce((total, { changes }) => total + Object.keys(changes).length, 0);
+    sendRequest('stagedEdits', { count });
+    vscode.setState({ runId: state.runId, staged });
   }
 
   function errorSection({ message, sql, line, cancelled }) {
@@ -225,9 +258,12 @@ import { isTextColumn, scalarEquals } from './valueParsing';
   function rowsSection(result, resultIndex, runId) {
     const { editable } = result;
     const locked = new Set(editable?.lockedRows);
+    const kept = vscode.getState();
+    const staged = (kept?.runId === runId && kept.staged[resultIndex]) || [];
     /** Row index → column index → new value. */
-    const edits = new Map();
-    let submitting = false;
+    const edits = new Map(staged.map(({ rowIndex, changes }) => [rowIndex, changes]));
+    /** Request id of the edits being reviewed or saved. Until then no others can be made. */
+    let submitting = null;
     let grid;
     let ready = false;
 
@@ -236,7 +272,7 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     const caption = create('div', 'resultCaption');
     const meta = [
       result.truncated
-        ? `first ${plural(result.rowCount, 'row')}, there are more`
+        ? `first ${plural(result.rowCount, 'row')} (more available)`
         : plural(result.rowCount, 'row'),
       formatDuration(result.durationMs),
     ];
@@ -262,11 +298,15 @@ import { isTextColumn, scalarEquals } from './valueParsing';
 
     revert.addEventListener('click', () => {
       edits.clear();
+      editsChanged();
       refresh();
+      keepFocus();
     });
     submit.addEventListener('click', () => {
-      hold(true);
-      sendRequest('previewEdits', { runId, resultIndex, edits: payload() });
+      // The press may have ended an edit that took back the last change.
+      if (edits.size > 0) {
+        hold(sendRequest('previewEdits', { runId, resultIndex, edits: payload() }));
+      }
     });
 
     function mount() {
@@ -278,34 +318,41 @@ import { isTextColumn, scalarEquals } from './valueParsing';
         data: gridData(),
         // Fields are positional: names may repeat, contain dots, or be `count(*)`.
         columns: result.columns.map((name, index) => gridColumn(name, index)),
-        index: '_i',
-        nestedFieldSeparator: false,
-        layout: 'fitDataStretch',
-        height: '100%',
+        ...GRID_OPTIONS,
         placeholder: 'No rows.',
-        reactiveData: false,
-        rowHeight: 28,
         selectableRows: false,
-        columnDefaults: { resizable: true },
+        columnDefaults: COLUMN_DEFAULTS,
       });
+      inner.setAttribute('aria-label', oneLine(result.sql));
+      redrawOnResize(grid, inner);
+      addGridKeys(grid, inner, () => (bar.hidden ? exportButton : submit).focus());
       grid.on('tableBuilt', () => {
         ready = true;
       });
+      renderBar();
     }
 
     function gridColumn(name, index) {
       const column = editable?.columns[index];
+      const alignment = result.numeric[index] ? 'right' : 'left';
       return {
         title: name,
-        titleFormatter: () => create('span', '', name),
+        hozAlign: alignment,
+        headerHozAlign: alignment,
+        titleFormatter: () => {
+          const title = create('span', 'dbx-col-title', name);
+          title.tabIndex = 0;
+          title.setAttribute('role', 'button');
+          return title;
+        },
         field: `c${index}`,
-        minWidth: 80,
         sorter: compareValues,
         formatter: (cell) => {
+          cell.getElement().tabIndex = 0;
           mark(cell, index);
           return renderValue(cell.getValue());
         },
-        editor: column ? cellEditor(column) : undefined,
+        editor: column ? cellEditor(column, showStatus) : undefined,
         editable: (cell) => Boolean(column) && !submitting && !locked.has(cell.getData()._i),
         cellEdited: (cell) => {
           stage(cell.getData()._i, index, cell.getValue());
@@ -316,11 +363,12 @@ import { isTextColumn, scalarEquals } from './valueParsing';
     }
 
     function cellMenu(cell, name, column) {
+      finishEditing();
       const value = cell.getValue();
       const menu = [
         { label: 'View value', action: () => viewValue(name, value) },
         { label: 'Copy value', action: () => copyText(displayText(value), showStatus) },
-        { label: 'Copy row as JSON', action: () => copyText(rowAsJson(cell.getData()._i), showStatus) },
+        { label: 'Copy row as JSON', action: () => copyText(rowAsJson(cell.getData()), showStatus) },
       ];
       if (column && !submitting && !locked.has(cell.getData()._i)) {
         menu.push({ separator: true });
@@ -334,9 +382,10 @@ import { isTextColumn, scalarEquals } from './valueParsing';
       return menu;
     }
 
-    function rowAsJson(rowIndex) {
-      const row = result.rows[rowIndex];
-      return JSON.stringify(Object.fromEntries(result.columns.map((name, index) => [name, row[index]])), null, 2);
+    /** As shown: with staged edits, and with names that occur twice numbered. */
+    function rowAsJson(item) {
+      const names = uniqueColumnNames(result.columns);
+      return JSON.stringify(Object.fromEntries(names.map((name, index) => [name, item[`c${index}`]])), null, 2);
     }
 
     function gridData() {
@@ -362,7 +411,8 @@ import { isTextColumn, scalarEquals } from './valueParsing';
       } else {
         edits.delete(rowIndex);
       }
-      renderBar();
+      whenReleased(renderBar);
+      editsChanged();
     }
 
     function mark(cell, index) {
@@ -380,16 +430,22 @@ import { isTextColumn, scalarEquals } from './valueParsing';
       bar.hidden = count === 0;
     }
 
-    function hold(value) {
-      submitting = value;
-      submit.disabled = value;
-      revert.disabled = value;
+    function hold(requestId) {
+      submitting = requestId;
+      renderButtons();
+    }
+
+    function renderButtons() {
+      const running = state.console?.running ?? false;
+      submit.disabled = submitting !== null || running;
+      submit.title = running ? 'Available when the query has finished' : '';
+      revert.disabled = submitting !== null;
     }
 
     function refresh() {
       renderBar();
       if (ready) {
-        grid.replaceData(gridData()).catch((error) => console.error(error));
+        replaceRows(grid, gridData());
       }
     }
 
@@ -397,7 +453,9 @@ import { isTextColumn, scalarEquals } from './valueParsing';
       element,
       mount,
       destroy: () => grid.destroy(),
-      release: () => hold(false),
+      release: (requestId) => requestId === submitting && hold(null),
+      payload,
+      renderButtons,
 
       async confirm(statements) {
         const apply = await confirmPreview({
@@ -406,21 +464,26 @@ import { isTextColumn, scalarEquals } from './valueParsing';
           inTransaction: state.console?.transactionOpen,
         });
         if (apply) {
-          sendRequest('applyEdits', { runId, resultIndex, edits: payload() });
+          hold(sendRequest('applyEdits', { runId, resultIndex, edits: payload() }));
         } else {
-          hold(false);
+          hold(null);
+          keepFocus();
         }
       },
 
       /** The host reports each cell as the database stored it. */
-      applied(rows) {
+      applied(rows, requestId) {
         for (const { rowIndex, changes } of rows) {
           for (const [index, value] of Object.entries(changes)) {
             result.rows[rowIndex][index] = value;
           }
         }
-        edits.clear();
-        hold(false);
+        // Or it was a rollback that put values back, and what is staged stays.
+        if (requestId === submitting) {
+          edits.clear();
+          editsChanged();
+          hold(null);
+        }
         refresh();
       },
     };
@@ -428,22 +491,20 @@ import { isTextColumn, scalarEquals } from './valueParsing';
 
   // --- helpers -------------------------------------------------------------
 
-  /** Numbers by size, even those too long for a JavaScript number; else text. */
   function compareValues(a, b) {
     if (a === null || b === null) {
       return a === b ? 0 : a === null ? -1 : 1;
     }
-    const numeric = /^-?\d+(\.\d+)?$/;
-    if (numeric.test(a) && numeric.test(b)) {
-      return Number(a) - Number(b) || String(a).localeCompare(String(b));
-    }
-    return String(a).localeCompare(String(b));
+    return compareNumbers(a, b) ?? String(a).localeCompare(String(b));
   }
 
   function create(tag, className = '', text = '') {
     const element = document.createElement(tag);
     element.className = className;
     element.textContent = text;
+    if (tag === 'i') {
+      element.setAttribute('aria-hidden', 'true');
+    }
     return element;
   }
 

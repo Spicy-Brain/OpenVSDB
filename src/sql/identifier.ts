@@ -1,11 +1,11 @@
 export type SqlDialect = 'mysql' | 'sqlite';
 
 export function quoteIdentifier(dialect: SqlDialect, identifier: string): string {
-  if (!identifier || identifier.trim().length === 0) {
-    throw new Error('Identifier cannot be empty.');
-  }
-
   if (dialect === 'mysql') {
+    // SQLite does allow blank names.
+    if (identifier.trim() === '') {
+      throw new Error('Identifier cannot be empty.');
+    }
     return `\`${identifier.replace(/`/g, '``')}\``;
   }
 

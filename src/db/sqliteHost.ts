@@ -1,4 +1,6 @@
 import { DatabaseSync, StatementSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { isSpace, readToken } from '../sql/lexer';
 import { ColumnOrigin, RawValue } from '../types';
 
 /**
@@ -9,11 +11,13 @@ import { ColumnOrigin, RawValue } from '../types';
  */
 export type HostRequest =
   | { op: 'open'; filePath: string; readOnly: boolean }
-  /** Run one statement, returning at most `maxRows` rows. */
-  | { op: 'run'; sql: string; params?: RawValue[]; maxRows?: number }
+  /** Run one statement, returning at most `maxRows` rows. See {@link RunOptions.scriptFile}. */
+  | { op: 'run'; sql: string; params?: RawValue[]; maxRows?: number; scriptFile?: boolean }
   | { op: 'openCursor'; sql: string; params?: RawValue[] }
   | { op: 'fetch'; count: number }
-  | { op: 'closeCursor' };
+  | { op: 'closeCursor' }
+  /** Close the database and end the process. */
+  | { op: 'close' };
 
 export interface HostResult {
   /** Empty for statements that do not produce rows. */
@@ -33,19 +37,27 @@ export type HostReply =
 
 type BindValue = null | number | bigint | string | Uint8Array;
 
+/** Rows of one fetch may take this much memory, give or take the last one. */
+const FETCH_BYTES = 1024 * 1024;
+
 let db: DatabaseSync | undefined;
 let cursor: Iterator<unknown> | undefined;
 
 function handle(request: HostRequest): HostResult {
   switch (request.op) {
     case 'open':
-      db = new DatabaseSync(request.filePath, { readOnly: request.readOnly });
+      db = new DatabaseSync(request.filePath, {
+        readOnly: request.readOnly,
+        // SQLite's own default. Existing views and triggers rely on it.
+        enableDoubleQuotedStringLiterals: true,
+      });
       db.exec('PRAGMA busy_timeout = 2000');
       // The file is only read on first use; fail now if it is not a database.
       db.prepare('SELECT count(*) FROM sqlite_master').get();
       return reply({});
 
     case 'run': {
+      allowSchemaWrites(request.scriptFile ?? false);
       const statement = prepare(request.sql);
       const params = (request.params ?? []).map(toBindValue);
       const columns = statement.columns();
@@ -71,14 +83,28 @@ function handle(request: HostRequest): HostResult {
       if (!cursor) {
         throw new Error('No open cursor.');
       }
-      return reply(take(cursor, request.count));
+      return reply(take(cursor, request.count, FETCH_BYTES));
     }
 
     case 'closeCursor':
       cursor?.return?.();
       cursor = undefined;
       return reply({});
+
+    case 'close':
+      return shutDown();
   }
+}
+
+/** Closing merges what is in the -wal file into the database; being killed does not. */
+function shutDown(): never {
+  db?.close();
+  process.exit(0);
+}
+
+/** Newer versions of Node refuse what `sqlite3 .dump` writes to recreate virtual tables. */
+function allowSchemaWrites(allowed: boolean): void {
+  (db as { enableDefensive?(active: boolean): void } | undefined)?.enableDefensive?.(!allowed);
 }
 
 function prepare(sql: string): StatementSync {
@@ -86,11 +112,35 @@ function prepare(sql: string): StatementSync {
     throw new Error('The database is not open.');
   }
   const statement = db.prepare(sql);
+  // SQLite only looks at the first statement and says nothing about the rest.
+  const ignored = nextStatement(sql, statement.sourceSQL.length);
+  if (ignored !== undefined) {
+    throw new Error(
+      `Only one statement can run at a time, and another one follows it: "${sql.slice(ignored, ignored + 80)}". ` +
+        'Nothing was run.',
+    );
+  }
   // Integers past 2^53 throw as numbers, and rows as objects would lose all but
   // the last of several columns with the same name.
   statement.setReadBigInts(true);
   statement.setReturnArrays(true);
   return statement;
+}
+
+/** Where anything but comments and empty statements starts, from `pos` on. */
+function nextStatement(sql: string, pos: number): number | undefined {
+  while (pos < sql.length) {
+    if (isSpace(sql[pos]) || sql[pos] === ';') {
+      pos += 1;
+      continue;
+    }
+    const token = readToken(sql, pos, 'sqlite');
+    if (token.kind !== 'comment') {
+      return pos;
+    }
+    pos = token.end;
+  }
+  return undefined;
 }
 
 function describe(statement: StatementSync): Pick<HostResult, 'columns' | 'origins'> {
@@ -106,17 +156,23 @@ function describe(statement: StatementSync): Pick<HostResult, 'columns' | 'origi
 }
 
 /**
- * The next `count` rows. Leaves the iterator right behind them, so `more` only
- * says that the end was not reached yet: looking would use up a row.
+ * The next `count` rows, or fewer once they take `bytes`. Leaves the iterator
+ * right behind them, so `more` only says that the end was not reached yet:
+ * looking would use up a row.
  */
-function take(iterator: Iterator<unknown>, count: number): Pick<HostResult, 'rows' | 'more'> {
+function take(iterator: Iterator<unknown>, count: number, bytes = Infinity): Pick<HostResult, 'rows' | 'more'> {
   const rows: RawValue[][] = [];
-  while (rows.length < count) {
+  let size = 0;
+  while (rows.length < count && size < bytes) {
     const next = iterator.next();
     if (next.done) {
       return { rows, more: false };
     }
-    rows.push((next.value as unknown[]).map(toRawValue));
+    const row = (next.value as unknown[]).map(toRawValue);
+    rows.push(row);
+    for (const value of row) {
+      size += typeof value === 'string' || value instanceof Uint8Array ? value.length : 8;
+    }
   }
   return { rows, more: true };
 }
@@ -147,10 +203,8 @@ function toBindValue(value: RawValue): BindValue {
     return value ? 1n : 0n;
   }
   // JS numbers bind as REAL, which would store 5 as 5.0 in an untyped column.
-  if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    return BigInt(value);
-  }
-  return value;
+  // Integers past 2^53 travel as bigint or text, so a number that large was REAL.
+  return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
 }
 
 process.on('message', (message: { id: number; request: HostRequest }) => {
@@ -170,4 +224,19 @@ process.on('message', (message: { id: number; request: HostRequest }) => {
 });
 
 // The extension host is gone: leave nothing behind holding a lock.
-process.on('disconnect', () => process.exit(0));
+process.on('disconnect', shutDown);
+
+// While a query runs nothing above can, so after a crash of the extension host
+// it would go on until it is done. This thread notices.
+new Worker(
+  `setInterval(() => {
+    try {
+      process.kill(${process.ppid}, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') {
+        process.kill(process.pid, 'SIGKILL');
+      }
+    }
+  }, 2000)`,
+  { eval: true, execArgv: [] },
+).unref();

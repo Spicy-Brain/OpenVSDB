@@ -49,6 +49,10 @@ export function buildMySqlConnectionOptions(
     supportBigNumbers: true,
     jsonStrings: true,
 
+    // The server keeps a limited number for all its clients together, and every
+    // filter and sort makes another one. The driver would hold on to 16,000.
+    maxPreparedStatements: 100,
+
     // mysql_clear_password hands the server the plain password; LDAP and PAM
     // servers need it, everyone else should refuse it. The driver only checks
     // this flag, so leave it out entirely unless the user opted in.
